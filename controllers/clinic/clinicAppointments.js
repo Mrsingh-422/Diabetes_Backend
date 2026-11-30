@@ -13,6 +13,7 @@ const {  syncClinicWardAndBedCapacity } = require('../../utils/opdTokenHelper');
 const { sendPushNotification } = require('../../utils/notification');
 const crypto = require('crypto');
 const moment = require('moment');
+const mongoose = require('mongoose')
 const { assignOpdTokenToAppointment, getOpdTokenQueueStatus } = require('../../utils/opdTokenHelper');
 // Safe JSON parser for FormData
 const parseField = (val) => {
