@@ -468,7 +468,7 @@ const bookClinicOrder = async (req, res) => {
 };
 
 // ==========================================
-// 💳 3. VERIFY RAZORPAY PAYMENT (OPD Token + Removes IPD Bed Hold & Allots Bed)
+// 💳 3. VERIFY RAZORPAY PAYMENT (OPD Token + Removes Bed Hold & Marks OPD Referral 'Admitted')
 // ==========================================
 const verifyClinicPayment = async (req, res) => {
     try {
@@ -544,6 +544,17 @@ const verifyClinicPayment = async (req, res) => {
             await syncClinicWardAndBedCapacity(booking.clinicId, booking.wardId);
         }
 
+        // Sync parent OPD appointment admissionReferral status from 'Reserved' -> 'Admitted'
+        if (booking.bookingType === 'Admission' && booking.opdAppointmentId) {
+            await Appointment.findByIdAndUpdate(booking.opdAppointmentId, {
+                $set: {
+                    'admissionReferral.status': 'Admitted',
+                    'admissionReferral.bedId': booking.bedId || null,
+                    'admissionReferral.wardId': booking.wardId || null
+                }
+            });
+        }
+
         // Generate OPD Token on Payment Confirmation if OPD + Doctor selected
         let tokenDetails = null;
         if (booking.bookingType === 'Appointment' && booking.doctorId) {
@@ -566,7 +577,6 @@ const verifyClinicPayment = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 📋 4. GET MY CLINIC BOOKINGS (Includes Token & Live Wait Status for OPD)
 // ==========================================

@@ -207,7 +207,8 @@ const getOpdTokenQueueStatus = async (appointment) => {
 
 
 /**
- * Releases expired bed holds (10/20/30 mins) and synchronizes Ward availableBeds counts.
+ * Releases expired bed holds (10/20/30 mins), marks parent OPD admissionReferral as Cancelled,
+ * and synchronizes Ward availableBeds counts.
  */
 const syncClinicWardAndBedCapacity = async (clinicId, specificWardId = null) => {
     if (!clinicId) return;
@@ -236,6 +237,13 @@ const syncClinicWardAndBedCapacity = async (clinicId, specificWardId = null) => 
             isPermanent: true
         };
         await appt.save();
+
+        // Sync parent OPD appointment referral status to Cancelled
+        if (appt.opdAppointmentId) {
+            await Appointment.findByIdAndUpdate(appt.opdAppointmentId, {
+                $set: { 'admissionReferral.status': 'Cancelled' }
+            });
+        }
     }
 
     // 2. Also release any orphan Reserved beds whose holdExpiresAt passed

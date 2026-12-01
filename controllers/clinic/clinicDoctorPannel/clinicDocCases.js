@@ -163,7 +163,123 @@ const buildIdCondition = (idParam) => {
 };
 
 // ==========================================
-// Shared Core: Lightweight List Fetcher (Supports ?skipped=true|false & Skipped Tokens Sorted Below Active Queue)
+// Helper 5: Build Complete Non-Destructive Referral Chain History
+// Fetches all previous doctors' vitals, prescriptions, pharmacy medicines & lab tests
+// ==========================================
+const buildReferralChainHistory = async (startFromAppointmentId) => {
+    const chain = [];
+    const visitedIds = new Set();
+    let currentRefId = startFromAppointmentId?._id || startFromAppointmentId || null;
+    let safetyHopCount = 0;
+
+    while (currentRefId && safetyHopCount < 10) {
+        const idStr = String(currentRefId);
+        if (visitedIds.has(idStr)) break;
+        visitedIds.add(idStr);
+        safetyHopCount += 1;
+
+        const prevAppt = await Appointment.findById(currentRefId)
+            .populate('doctorId', 'name email phone speciality qualification cabinNumber profileImage')
+            .populate('clinicPharmacyReferral.pharmacyId', 'name phone address city')
+            .populate('clinicLabReferral.labId', 'name phone address city')
+            .populate('bedsideCareTeam.doctorId', 'name speciality qualification profileImage')
+            .lean();
+
+        if (!prevAppt) break;
+
+        const prevPrescriptions = await Prescription.find({ appointmentId: prevAppt._id })
+            .populate('doctorId', 'name speciality qualification signatureImage profileImage')
+            .sort({ createdAt: -1 })
+            .lean();
+
+        chain.push({
+            appointmentId: prevAppt._id,
+            bookingId: prevAppt.bookingId,
+            bookingType: prevAppt.bookingType,
+            appointmentDate: prevAppt.appointmentDate,
+            appointmentTime: prevAppt.appointmentTime,
+            status: prevAppt.status,
+            doctor: prevAppt.doctorId || null,
+            vitals: prevAppt.clinicalSummary?.vitals || null,
+            clinicalSummary: {
+                chiefComplaint: prevAppt.clinicalSummary?.chiefComplaint || "",
+                diagnosis: prevAppt.clinicalSummary?.diagnosis || "",
+                investigation: prevAppt.clinicalSummary?.investigation || "",
+                doctorSuggestions: prevAppt.clinicalSummary?.doctorSuggestions || "",
+                treatmentResult: prevAppt.clinicalSummary?.treatmentResult || "",
+                uploadedReports: prevAppt.clinicalSummary?.uploadedReports || []
+            },
+            prescriptions: prevPrescriptions,
+            prescribedMedicinesToPharmacy: prevAppt.clinicPharmacyReferral || null,
+            prescribedLabTests: prevAppt.clinicLabReferral || null,
+            secondaryOpinions: prevAppt.bedsideCareTeam || []
+        });
+
+        currentRefId = prevAppt.referredFromAppointmentId || null;
+    }
+
+    // Immediate referring doctor is index 0; chronological order is reversed
+    const immediatePreviousDoctorRecord = chain.length > 0 ? chain[0] : null;
+    const chronologicalChain = [...chain].reverse();
+
+    const previousDoctorPrescriptions = [];
+    const previousMedicines = [];
+    const previousLabTests = [];
+
+    chronologicalChain.forEach((step) => {
+        const docName = step.doctor?.name || "Previous Doctor";
+
+        if (Array.isArray(step.prescriptions)) {
+            step.prescriptions.forEach((rx) => {
+                previousDoctorPrescriptions.push(rx);
+                if (Array.isArray(rx.medicines)) {
+                    rx.medicines.forEach((m) => {
+                        previousMedicines.push({
+                            ...m,
+                            prescribedByDoctor: docName,
+                            sourceBookingId: step.bookingId,
+                            source: 'Prescription'
+                        });
+                    });
+                }
+            });
+        }
+
+        if (step.prescribedMedicinesToPharmacy?.medicines?.length > 0) {
+            step.prescribedMedicinesToPharmacy.medicines.forEach((pm) => {
+                previousMedicines.push({
+                    ...pm,
+                    prescribedByDoctor: docName,
+                    sourceBookingId: step.bookingId,
+                    source: 'Clinic-Pharmacy-Referral'
+                });
+            });
+        }
+
+        if (step.prescribedLabTests?.tests?.length > 0) {
+            step.prescribedLabTests.tests.forEach((lt) => {
+                previousLabTests.push({
+                    ...lt,
+                    priority: step.prescribedLabTests.priority || 'Routine',
+                    prescribedByDoctor: docName,
+                    sourceBookingId: step.bookingId,
+                    sentAt: step.prescribedLabTests.sentAt || null
+                });
+            });
+        }
+    });
+
+    return {
+        immediatePreviousDoctorRecord,
+        referralChainHistory: chronologicalChain,
+        previousDoctorPrescriptions,
+        previousMedicines,
+        previousLabTests
+    };
+};
+
+// ==========================================
+// Shared Core: Lightweight List Fetcher (With isReferredCase Flag)
 // ==========================================
 const fetchCategoryAppointmentsList = async (req, res, categoryMode) => {
     try {
@@ -269,7 +385,7 @@ const fetchCategoryAppointmentsList = async (req, res, categoryMode) => {
         const [totalDocs, docs] = await Promise.all([
             Appointment.countDocuments(query),
             Appointment.find(query)
-                .select('_id bookingId bookingType consultationType status doctorAcceptanceStatus triageLevel bookingReason isDoctorSelectedAlready appointmentDate appointmentTime startDate endDate stayDuration wardName bedNumber ambulanceId totalAmount paymentStatus userId clinicId doctorId pendingDoctorId tokenNumber formattedToken tokenIntervalMinutes opdRoomNumber isTokenSkipped tokenSkipCount tokenSkippedAt tokenSkipReason patients address createdAt')
+                .select('_id bookingId bookingType consultationType status doctorAcceptanceStatus triageLevel bookingReason isDoctorSelectedAlready isReferredCase referralRecordId referredByDoctorId appointmentDate appointmentTime startDate endDate stayDuration wardName bedNumber ambulanceId totalAmount paymentStatus userId clinicId doctorId pendingDoctorId tokenNumber formattedToken tokenIntervalMinutes opdRoomNumber isTokenSkipped tokenSkipCount tokenSkippedAt tokenSkipReason patients address createdAt')
                 .populate('userId', 'name phone profilePic gender dob age familyMember')
                 .populate('ambulanceId', 'vehicleNumber vehicleType')
                 .sort(sortOrder)
@@ -295,6 +411,7 @@ const fetchCategoryAppointmentsList = async (req, res, categoryMode) => {
                     status: appt.status,
                     doctorAcceptanceStatus: acceptanceState,
                     isDoctorSelectedAlready: Boolean(appt.isDoctorSelectedAlready),
+                    isReferredCase: Boolean(appt.isReferredCase || appt.referralRecordId),
                     canRespondToAssignment: ((String(appt.doctorId) === String(doctorId) && acceptanceState === 'Pending') || isPendingHandover) &&
                         !['Completed', 'Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'].includes(appt.status),
                     patient: {
@@ -374,7 +491,8 @@ const fetchCategoryAppointmentsList = async (req, res, categoryMode) => {
 
 
 // ==========================================
-// Shared Core: Full 360° Appointment Detail By ID (Includes Live Token Queue Status for OPD)
+// Shared Core: Full 360° Appointment Detail By ID (Includes All Referred Case & Combined Clinical Keys)
+// Used by: getClinicDoctorOpdById, getClinicDoctorIpdById, getClinicDoctorEmergencyById
 // ==========================================
 const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
     try {
@@ -438,6 +556,9 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             .populate('bedId', 'bedNumber status pricePerDay')
             .populate('ambulanceId', 'name vehicleNumber vehicleType phone pricing supportStaff')
             .populate('opdAppointmentId', 'bookingId appointmentDate appointmentTime status')
+            .populate('referredByDoctorId', 'name email phone speciality qualification cabinNumber profileImage')
+            .populate('referredFromAppointmentId', 'bookingId appointmentDate appointmentTime clinicalSummary')
+            .populate('referralRecordId', 'referralCode reason clinicalNotes priority bookedAt feeAmount paymentMethod paymentStatus')
             .populate('prescriptionId')
             .populate('couponDetails.couponId', 'couponName discountPercentage maxDiscount')
             .populate('clinicPharmacyReferral.pharmacyId', 'name phone address city')
@@ -457,10 +578,21 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             });
         }
 
-        const prescriptions = await Prescription.find({ appointmentId: appointment._id })
-            .populate('doctorId', 'name speciality qualification signatureImage profileImage')
-            .sort({ createdAt: -1 })
-            .lean();
+        const [prescriptions, referralHistoryBundle] = await Promise.all([
+            Prescription.find({ appointmentId: appointment._id })
+                .populate('doctorId', 'name speciality qualification signatureImage profileImage')
+                .sort({ createdAt: -1 })
+                .lean(),
+            appointment.referredFromAppointmentId
+                ? buildReferralChainHistory(appointment.referredFromAppointmentId)
+                : Promise.resolve({
+                    immediatePreviousDoctorRecord: null,
+                    referralChainHistory: [],
+                    previousDoctorPrescriptions: [],
+                    previousMedicines: [],
+                    previousLabTests: []
+                })
+        ]);
 
         const latestPrescription = prescriptions.length > 0 ? prescriptions[0] : null;
         const resolvedPatient = resolvePatientProfile(appointment);
@@ -508,6 +640,68 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
                 }
             });
         }
+
+        const currentDoctorName = appointment.doctorId?.name || "Current Doctor";
+        const currentMedicines = [];
+        prescriptions.forEach((rx) => {
+            if (Array.isArray(rx.medicines)) {
+                rx.medicines.forEach((m) => {
+                    currentMedicines.push({
+                        ...m,
+                        prescribedByDoctor: currentDoctorName,
+                        sourceBookingId: appointment.bookingId,
+                        source: 'Current-Doctor-Prescription'
+                    });
+                });
+            }
+        });
+        if (appointment.clinicPharmacyReferral?.medicines?.length > 0) {
+            appointment.clinicPharmacyReferral.medicines.forEach((pm) => {
+                currentMedicines.push({
+                    ...pm,
+                    prescribedByDoctor: currentDoctorName,
+                    sourceBookingId: appointment.bookingId,
+                    source: 'Current-Doctor-Clinic-Pharmacy'
+                });
+            });
+        }
+
+        const currentLabTests = (appointment.clinicLabReferral?.tests || []).map((lt) => ({
+            ...lt,
+            priority: appointment.clinicLabReferral?.priority || 'Routine',
+            prescribedByDoctor: currentDoctorName,
+            sourceBookingId: appointment.bookingId,
+            sentAt: appointment.clinicLabReferral?.sentAt || null
+        }));
+
+        const currentDoctorRecord = {
+            appointmentId: appointment._id,
+            bookingId: appointment.bookingId,
+            status: appointment.status,
+            doctor: appointment.doctorId || null,
+            vitals: appointment.clinicalSummary?.vitals || null,
+            clinicalSummary: appointment.clinicalSummary || null,
+            prescriptions,
+            prescribedMedicinesToPharmacy: appointment.clinicPharmacyReferral || null,
+            prescribedLabTests: appointment.clinicLabReferral || null,
+            admissionReferral: appointment.admissionReferral || null,
+            secondaryOpinions: appointment.bedsideCareTeam || []
+        };
+
+        const combinedClinicalView = {
+            allMedicinesHistory: [
+                ...referralHistoryBundle.previousMedicines,
+                ...currentMedicines
+            ],
+            allLabTestsHistory: [
+                ...referralHistoryBundle.previousLabTests,
+                ...currentLabTests
+            ],
+            allPrescriptionsHistory: [
+                ...referralHistoryBundle.previousDoctorPrescriptions,
+                ...prescriptions
+            ]
+        };
 
         const clinicalFiles = {
             prescriptionPdf: latestPrescription?.pdfUrl || null,
@@ -564,6 +758,7 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             })
             : null;
 
+        const isReferred = Boolean(appointment.isReferredCase || appointment.referralRecordId);
         const isPrimaryDoctor = Boolean(
             appointment.doctorId &&
             appointment.doctorId._id?.toString() === String(doctorId)
@@ -582,9 +777,11 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
         return res.status(200).json({
             success: true,
             category: categoryMode,
+            isReferredCase: isReferred,
             data: {
                 ...appointment,
                 categoryTag: categoryMode,
+                isReferredCase: isReferred,
                 tokenQueueStatus,
                 resolvedPatient,
                 treatmentHistory: enrichedTreatmentHistory,
@@ -593,6 +790,11 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
                 billingSummary,
                 clinicalFiles,
                 prescriptions,
+                previousDoctorRecord: referralHistoryBundle.immediatePreviousDoctorRecord,
+                previousDoctorPrescriptions: referralHistoryBundle.previousDoctorPrescriptions,
+                referralChainHistory: referralHistoryBundle.referralChainHistory,
+                currentDoctorRecord,
+                combinedClinicalView,
                 doctorPermissions: {
                     isPrimaryDoctor,
                     isPendingHandoverTarget,
@@ -609,6 +811,7 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 
 // ==========================================
@@ -1155,7 +1358,12 @@ const getClinicDoctorReferredCasesList = async (req, res) => {
 
         const andConditions = [
             { doctorId: doctorId },
-            { isReferredCase: true }
+            {
+                $or: [
+                    { isReferredCase: true },
+                    { referralRecordId: { $ne: null } }
+                ]
+            }
         ];
 
         if (clinicId) {
@@ -1283,10 +1491,12 @@ const getClinicDoctorReferredCasesList = async (req, res) => {
 };
 
 // ==========================================
+// Es api ka use nhi kiya eski jagah opd details vala karna hai
 // 12. CLINIC DOCTOR GETS SINGLE REFERRED CASE FULL DETAILS BY ID
-// (Includes Referring Doctor's Prescriptions, Vitals & Notes)
+// (Without billingSummary)
 // @route   GET /api/clinic/doctor-panel/referred/appointments/:id
 // @access  Private (Clinic Doctor)
+
 // ==========================================
 const getClinicDoctorReferredCaseById = async (req, res) => {
     try {
@@ -1304,7 +1514,12 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
         const andConditions = [
             idCondition,
             { doctorId: doctorId },
-            { isReferredCase: true }
+            {
+                $or: [
+                    { isReferredCase: true },
+                    { referralRecordId: { $ne: null } }
+                ]
+            }
         ];
 
         if (clinicId) {
@@ -1322,7 +1537,7 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
             )
             .populate(
                 'doctorId',
-                'name email phone speciality qualification experienceYears gender profileImage cabinNumber dutyStatus fees'
+                'name email phone speciality qualification experienceYears gender profileImage signatureImage cabinNumber dutyStatus fees'
             )
             .populate(
                 'referredByDoctorId',
@@ -1339,8 +1554,12 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
             .populate('prescriptionId')
             .populate('clinicPharmacyReferral.pharmacyId', 'name phone address city')
             .populate('clinicLabReferral.labId', 'name phone address city')
+            .populate('admissionReferral.wardId', 'name type pricePerDay')
+            .populate('admissionReferral.bedId', 'bedNumber status pricePerDay')
+            .populate('admissionReferral.admissionAppointmentId', 'bookingId status wardName bedNumber')
             .populate('treatmentHistory.fromDoctorId', 'name speciality qualification profileImage phone')
             .populate('treatmentHistory.toDoctorId', 'name speciality qualification profileImage phone')
+            .populate('bedsideCareTeam.doctorId', 'name speciality qualification profileImage phone dutyStatus')
             .lean();
 
         if (!appointment) {
@@ -1350,17 +1569,20 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
             });
         }
 
-        const [prescriptions, previousDoctorPrescriptions, tokenQueueStatus] = await Promise.all([
+        const [prescriptions, referralHistoryBundle, tokenQueueStatus] = await Promise.all([
             Prescription.find({ appointmentId: appointment._id })
                 .populate('doctorId', 'name speciality qualification signatureImage profileImage')
                 .sort({ createdAt: -1 })
                 .lean(),
-            appointment.referredFromAppointmentId?._id
-                ? Prescription.find({ appointmentId: appointment.referredFromAppointmentId._id })
-                    .populate('doctorId', 'name speciality qualification profileImage')
-                    .sort({ createdAt: -1 })
-                    .lean()
-                : Promise.resolve([]),
+            appointment.referredFromAppointmentId
+                ? buildReferralChainHistory(appointment.referredFromAppointmentId)
+                : Promise.resolve({
+                    immediatePreviousDoctorRecord: null,
+                    referralChainHistory: [],
+                    previousDoctorPrescriptions: [],
+                    previousMedicines: [],
+                    previousLabTests: []
+                }),
             appointment.tokenNumber
                 ? getOpdTokenQueueStatus({
                     ...appointment,
@@ -1377,6 +1599,68 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
             appointment.status
         );
 
+        const currentDoctorName = appointment.doctorId?.name || "Current Doctor";
+        const currentMedicines = [];
+        prescriptions.forEach((rx) => {
+            if (Array.isArray(rx.medicines)) {
+                rx.medicines.forEach((m) => {
+                    currentMedicines.push({
+                        ...m,
+                        prescribedByDoctor: currentDoctorName,
+                        sourceBookingId: appointment.bookingId,
+                        source: 'Current-Doctor-Prescription'
+                    });
+                });
+            }
+        });
+        if (appointment.clinicPharmacyReferral?.medicines?.length > 0) {
+            appointment.clinicPharmacyReferral.medicines.forEach((pm) => {
+                currentMedicines.push({
+                    ...pm,
+                    prescribedByDoctor: currentDoctorName,
+                    sourceBookingId: appointment.bookingId,
+                    source: 'Current-Doctor-Clinic-Pharmacy'
+                });
+            });
+        }
+
+        const currentLabTests = (appointment.clinicLabReferral?.tests || []).map((lt) => ({
+            ...lt,
+            priority: appointment.clinicLabReferral?.priority || 'Routine',
+            prescribedByDoctor: currentDoctorName,
+            sourceBookingId: appointment.bookingId,
+            sentAt: appointment.clinicLabReferral?.sentAt || null
+        }));
+
+        const currentDoctorRecord = {
+            appointmentId: appointment._id,
+            bookingId: appointment.bookingId,
+            status: appointment.status,
+            doctor: appointment.doctorId || null,
+            vitals: appointment.clinicalSummary?.vitals || null,
+            clinicalSummary: appointment.clinicalSummary || null,
+            prescriptions,
+            prescribedMedicinesToPharmacy: appointment.clinicPharmacyReferral || null,
+            prescribedLabTests: appointment.clinicLabReferral || null,
+            admissionReferral: appointment.admissionReferral || null,
+            secondaryOpinions: appointment.bedsideCareTeam || []
+        };
+
+        const combinedClinicalView = {
+            allMedicinesHistory: [
+                ...referralHistoryBundle.previousMedicines,
+                ...currentMedicines
+            ],
+            allLabTestsHistory: [
+                ...referralHistoryBundle.previousLabTests,
+                ...currentLabTests
+            ],
+            allPrescriptionsHistory: [
+                ...referralHistoryBundle.previousDoctorPrescriptions,
+                ...prescriptions
+            ]
+        };
+
         const clinicalFiles = {
             prescriptionPdf: latestPrescription?.pdfUrl || null,
             dischargeSummaryPdf: appointment.clinicalSummary?.dischargeSummaryPdf || null,
@@ -1384,35 +1668,26 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
             insuranceDocument: appointment.insuranceDetails?.insuranceDocument || null
         };
 
-        const billingSummary = {
-            baseDoctorFee: appointment.pricingBreakdown?.baseFee || 0,
-            originalBaseFee: appointment.pricingBreakdown?.originalBaseFee || 0,
-            bedOrVisitCharges: appointment.pricingBreakdown?.visitCharges || 0,
-            ambulanceOrExtraCharges: appointment.pricingBreakdown?.extraCharges || 0,
-            specialServices: appointment.specialServices || [],
-            discountAmount: appointment.pricingBreakdown?.discountAmount || 0,
-            subtotal: appointment.pricingBreakdown?.subtotal || appointment.totalAmount || 0,
-            totalAmount: appointment.totalAmount || 0,
-            paymentStatus: appointment.paymentStatus || 'Pending',
-            paymentMethod: appointment.paymentMethod || appointment.paymentDetails?.method || null,
-            paymentDetails: appointment.paymentDetails || null
-        };
-
         const acceptanceState = appointment.doctorAcceptanceStatus || 'Pending';
 
         return res.status(200).json({
             success: true,
             category: 'REFERRED',
+            isReferredCase: true,
             data: {
                 ...appointment,
                 categoryTag: 'REFERRED',
+                isReferredCase: true,
                 tokenQueueStatus,
                 resolvedPatient,
                 treatmentHistory: enrichedTreatmentHistory,
-                billingSummary,
                 clinicalFiles,
                 prescriptions,
-                previousDoctorPrescriptions,
+                previousDoctorRecord: referralHistoryBundle.immediatePreviousDoctorRecord,
+                previousDoctorPrescriptions: referralHistoryBundle.previousDoctorPrescriptions,
+                referralChainHistory: referralHistoryBundle.referralChainHistory,
+                currentDoctorRecord,
+                combinedClinicalView,
                 doctorPermissions: {
                     isPrimaryDoctor: true,
                     doctorAcceptanceStatus: acceptanceState,
@@ -1426,8 +1701,9 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 module.exports = {
-     getClinicDoctorOpdList,
+    getClinicDoctorOpdList,
     getClinicDoctorOpdById,
     getClinicDoctorIpdList,
     getClinicDoctorIpdById,

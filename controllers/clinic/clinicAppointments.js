@@ -13,6 +13,7 @@ const {  syncClinicWardAndBedCapacity } = require('../../utils/opdTokenHelper');
 const { sendPushNotification } = require('../../utils/notification');
 const crypto = require('crypto');
 const moment = require('moment');
+const mongoose = require('mongoose');
 const { assignOpdTokenToAppointment, getOpdTokenQueueStatus } = require('../../utils/opdTokenHelper');
 // Safe JSON parser for FormData
 const parseField = (val) => {
@@ -949,7 +950,7 @@ const getClinicPendingAdmissionHolds = async (req, res) => {
 };
 
 // ==========================================
-// 🛏️ 10. CLINIC RECEPTION COLLECTS ADMISSION DEPOSIT (Removes Hold & Allots Bed as Occupied)
+// 🛏️ 10. CLINIC RECEPTION COLLECTS ADMISSION DEPOSIT (Removes Hold, Allots Bed & Marks OPD Referral 'Admitted')
 // @route   PATCH /api/clinic/booking/admission/collect-payment/:id
 // ==========================================
 const collectClinicAdmissionCounterPayment = async (req, res) => {
@@ -1010,6 +1011,17 @@ const collectClinicAdmissionCounterPayment = async (req, res) => {
         };
         await appointment.save();
 
+        // Sync parent OPD appointment admissionReferral status from 'Reserved' -> 'Admitted'
+        if (appointment.opdAppointmentId) {
+            await Appointment.findByIdAndUpdate(appointment.opdAppointmentId, {
+                $set: {
+                    'admissionReferral.status': 'Admitted',
+                    'admissionReferral.bedId': appointment.bedId || null,
+                    'admissionReferral.wardId': appointment.wardId || null
+                }
+            });
+        }
+
         await syncClinicWardAndBedCapacity(clinicId, bed.wardId);
 
         if (appointment.userId?._id) {
@@ -1036,7 +1048,7 @@ const collectClinicAdmissionCounterPayment = async (req, res) => {
 };
 
 // ==========================================
-// 🔄 11. CLINIC RECEPTION SWITCHES HELD BED BEFORE PAYMENT
+// 🔄 11. CLINIC RECEPTION SWITCHES HELD BED BEFORE PAYMENT (Syncs Parent OPD Referral Too)
 // @route   PATCH /api/clinic/booking/admission/switch-bed/:id
 // ==========================================
 const switchClinicHeldBedAtCounter = async (req, res) => {
@@ -1045,7 +1057,7 @@ const switchClinicHeldBedAtCounter = async (req, res) => {
         const clinicId = req.user.id;
         const { newBedId } = req.body || {};
 
-        if (!newBedId || !mongoose.isValidObjectId(newBedId)) {
+        if (!newBedId || !mongoose.Types.ObjectId.isValid(newBedId)) {
             return res.status(400).json({ success: false, message: "Valid newBedId is required." });
         }
 
@@ -1105,6 +1117,16 @@ const switchClinicHeldBedAtCounter = async (req, res) => {
         appointment.pricingBreakdown.visitCharges = newDeposit;
         appointment.pricingBreakdown.subtotal = newDeposit;
         await appointment.save();
+
+        // Sync switched bedId & wardId on parent OPD appointment
+        if (appointment.opdAppointmentId) {
+            await Appointment.findByIdAndUpdate(appointment.opdAppointmentId, {
+                $set: {
+                    'admissionReferral.bedId': newTargetBed._id,
+                    'admissionReferral.wardId': newTargetBed.wardId?._id || null
+                }
+            });
+        }
 
         await syncClinicWardAndBedCapacity(clinicId);
 
