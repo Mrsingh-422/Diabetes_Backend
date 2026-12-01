@@ -948,7 +948,6 @@ const getClinicPendingAdmissionHolds = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 🛏️ 10. CLINIC RECEPTION COLLECTS ADMISSION DEPOSIT (Removes Hold, Allots Bed & Marks OPD Referral 'Admitted')
 // @route   PATCH /api/clinic/booking/admission/collect-payment/:id
