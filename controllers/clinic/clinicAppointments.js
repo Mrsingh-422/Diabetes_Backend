@@ -16,7 +16,7 @@ const moment = require('moment');
 <<<<<<< HEAD
 const mongoose = require('mongoose');
 =======
-const mongoose = require('mongoose')
+
 >>>>>>> 177355ae5be8f26adefc12cb8da2895e94c79028
 const { assignOpdTokenToAppointment, getOpdTokenQueueStatus } = require('../../utils/opdTokenHelper');
 // Safe JSON parser for FormData
