@@ -1142,6 +1142,180 @@ const switchClinicHeldBedAtCounter = async (req, res) => {
     }
 };
 
+// ==========================================
+// 💰 12. CLINIC GETS IPD CASES READY FOR FINAL BILLING & DISCHARGE ('Discharge-Pending')
+// @route   GET /api/clinic/booking/ipd/pending-settlements
+// @access  Private (Clinic)
+// ==========================================
+const getClinicPendingIpdSettlements = async (req, res) => {
+    try {
+        const clinicId = req.user.id;
+        const now = new Date();
+
+        const cases = await Appointment.find({
+            clinicId,
+            bookingType: 'Admission',
+            status: 'Discharge-Pending'
+        })
+            .populate('userId', 'name phone email')
+            .populate('doctorId', 'name speciality cabinNumber')
+            .populate('bedId', 'bedNumber pricePerDay')
+            .populate('wardId', 'name type pricePerDay')
+            .sort({ updatedAt: -1 })
+            .lean();
+
+        const data = cases.map((item) => {
+            const perDayBedPrice = Number(item.bedId?.pricePerDay || item.wardId?.pricePerDay || 500);
+            const checkIn = moment(item.startDate || item.createdAt);
+            const checkOut = moment(item.clinicalSummary?.dischargedAt || now);
+            const exactHours = Number(Math.max(0, checkOut.diff(checkIn) / (1000 * 60 * 60)).toFixed(1));
+            const actualStayDays = Math.max(1, Math.ceil(exactHours / 24));
+            const actualBedCharge = actualStayDays * perDayBedPrice;
+            const doctorFee = Number(item.pricingBreakdown?.baseFee || 0);
+            const extraServicesTotal = (item.specialServices || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
+            const discount = Number(item.pricingBreakdown?.discountAmount || 0);
+
+            const totalActualBill = Math.max(0, actualBedCharge + doctorFee + extraServicesTotal - discount);
+            const depositPaid = item.paymentStatus === 'Paid' ? Number(item.totalAmount || 0) : 0;
+            const netBalance = totalActualBill - depositPaid;
+
+            return {
+                _id: item._id,
+                bookingId: item.bookingId,
+                patientName: item.patients?.[0]?.patientName || item.userId?.name || "Patient",
+                patientPhone: item.userId?.phone || "",
+                doctor: item.doctorId || null,
+                wardName: item.wardName || item.wardId?.name || "",
+                bedNumber: item.bedNumber || item.bedId?.bedNumber || "",
+                dischargedAtByDoctor: item.clinicalSummary?.dischargedAt || null,
+                diagnosis: item.clinicalSummary?.diagnosis || "",
+                billingBreakdown: {
+                    actualStayDays,
+                    exactStayHours: exactHours,
+                    bedPricePerDay: perDayBedPrice,
+                    actualBedCharge,
+                    doctorFee,
+                    extraServicesTotal,
+                    discount,
+                    totalActualBill,
+                    depositAlreadyPaid: depositPaid,
+                    pendingBalanceToCollect: netBalance > 0 ? netBalance : 0,
+                    refundDueToUser: netBalance < 0 ? Math.abs(netBalance) : 0
+                }
+            };
+        });
+
+        return res.status(200).json({
+            success: true,
+            count: data.length,
+            data
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// ✅ 13. CLINIC SETTLES FINAL IPD PAYMENT, COMPLETES DISCHARGE & RELEASES BED
+// @route   PATCH /api/clinic/booking/ipd/settle-and-discharge/:id
+// @access  Private (Clinic)
+// ==========================================
+const settleAndDischargeClinicIpd = async (req, res) => {
+    try {
+        const clinicId = req.user.id;
+        const { id } = req.params;
+        const {
+            paymentMethod = 'Cash',
+            collectedAmount,
+            transactionReference = "",
+            notes = ""
+        } = req.body || {};
+
+        const isObjectId = mongoose.isValidObjectId(id);
+        const query = {
+            clinicId,
+            bookingType: 'Admission',
+            ...(isObjectId ? { _id: id } : { bookingId: String(id).trim() })
+        };
+
+        const appointment = await Appointment.findOne(query)
+            .populate('bedId', 'bedNumber pricePerDay wardId')
+            .populate('userId', 'name phone');
+
+        if (!appointment) {
+            return res.status(404).json({ success: false, message: "IPD admission record not found." });
+        }
+
+        if (appointment.status === 'Completed') {
+            return res.status(400).json({ success: false, message: "This IPD case is already discharged and settled." });
+        }
+
+        const now = new Date();
+        const perDayBedPrice = Number(appointment.bedId?.pricePerDay || 500);
+        const checkIn = moment(appointment.startDate || appointment.createdAt);
+        const checkOut = moment(appointment.clinicalSummary?.dischargedAt || now);
+        const exactHours = Number(Math.max(0, checkOut.diff(checkIn) / (1000 * 60 * 60)).toFixed(1));
+        const actualStayDays = Math.max(1, Math.ceil(exactHours / 24));
+        const actualBedCharge = actualStayDays * perDayBedPrice;
+        const doctorFee = Number(appointment.pricingBreakdown?.baseFee || 0);
+        const extraServicesTotal = (appointment.specialServices || []).reduce((s, x) => s + (Number(x.price) || 0), 0);
+        const discount = Number(appointment.pricingBreakdown?.discountAmount || 0);
+
+        const totalActualBill = Math.max(0, actualBedCharge + doctorFee + extraServicesTotal - discount);
+        const previousPaid = appointment.paymentStatus === 'Paid' ? Number(appointment.totalAmount || 0) : 0;
+        const netBalance = totalActualBill - previousPaid;
+
+        appointment.totalAmount = totalActualBill;
+        appointment.endDate = now;
+        appointment.status = 'Completed';
+        appointment.paymentStatus = netBalance < 0 ? 'Refund-Initiated' : 'Paid';
+        appointment.paymentDetails = {
+            ...(appointment.paymentDetails || {}),
+            method: String(paymentMethod).trim(),
+            amount: collectedAmount !== undefined ? Number(collectedAmount) : Math.max(0, netBalance),
+            currency: 'INR',
+            status: 'captured',
+            bank: notes || "Clinic Reception IPD Final Settlement",
+            razorpayPaymentId: transactionReference || `FINAL-IPD-${Date.now().toString().slice(-6)}`,
+            paidAt: now
+        };
+        await appointment.save();
+
+        // Release Bed back to Available & sync Ward availableBeds
+        if (appointment.bedId?._id || appointment.bedId) {
+            const bedId = appointment.bedId._id || appointment.bedId;
+            await Bed.findByIdAndUpdate(bedId, {
+                $set: { status: 'Available', holdExpiresAt: null, currentAppointmentId: null }
+            });
+            await syncClinicWardAndBedCapacity(clinicId, appointment.wardId || appointment.bedId?.wardId);
+        }
+
+        if (appointment.userId?._id) {
+            sendPushNotification(
+                appointment.userId._id,
+                'user',
+                "Discharged & Final Bill Settled",
+                `Your IPD admission (#${appointment.bookingId}) has been discharged and final billing (₹${totalActualBill}) is settled.`,
+                { appointmentId: String(appointment._id), type: 'CLINIC_IPD_DISCHARGED' }
+            ).catch(() => {});
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: `IPD case #${appointment.bookingId} settled & discharged. Bed ${appointment.bedNumber || ''} is now Available.`,
+            settlementSummary: {
+                actualStayDays,
+                totalActualBill,
+                previousPaid,
+                collectedNow: collectedAmount !== undefined ? Number(collectedAmount) : Math.max(0, netBalance),
+                refundDueToUser: netBalance < 0 ? Math.abs(netBalance) : 0
+            },
+            data: appointment
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 module.exports = {
     createClinicAppointmentByClinic,
@@ -1154,5 +1328,7 @@ module.exports = {
     confirmAndPayReferredCase,
     getClinicPendingAdmissionHolds,
     collectClinicAdmissionCounterPayment,
-    switchClinicHeldBedAtCounter
+    switchClinicHeldBedAtCounter,
+    getClinicPendingIpdSettlements,
+    settleAndDischargeClinicIpd
 };

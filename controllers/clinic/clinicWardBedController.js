@@ -4,6 +4,7 @@ const Bed = require('../../models/Bed');
 const Appointment = require('../../models/Appointment');
 const Doctor = require('../../models/Doctor');
 const Clinic = require('../../models/Clinic');
+const { syncClinicWardAndBedCapacity } = require('../../utils/opdTokenHelper');
 const moment = require('moment');
 const mongoose = require('mongoose');
 
@@ -76,52 +77,45 @@ const createClinicWardUnit = async (req, res) => {
 };
 
 // ==========================================
-// 🏥 1. GET CLINIC WARDS (With Real-Time Available/Occupied Beds Count)
+// 🏥 2. GET CLINIC WARDS (Real-Time Counts Directly From Bed Collection + Auto-Release Sync)
+// Endpoint: GET /api/clinic/wards/list
 // ==========================================
 const getClinicWards = async (req, res) => {
     try {
         const clinicId = req.params.clinicId || req.user.id;
-        const { date } = req.query;
 
-        const checkDate = date ? new Date(date) : new Date();
+        // 1. Auto-release any expired 10/20/30-min holds and sync Ward counts first
+        await syncClinicWardAndBedCapacity(clinicId);
 
-        // 1. Fetch all wards for this clinic
-        const wards = await Ward.find({ clinicId }).sort({createdAt:-1}).lean();
+        // 2. Fetch all wards and all beds for this clinic directly from DB
+        const [wards, allBeds] = await Promise.all([
+            Ward.find({ clinicId }).sort({ createdAt: -1 }).lean(),
+            Bed.find({ clinicId }).lean()
+        ]);
 
-        // 2. Fetch all active/confirmed bed appointments for this clinic on this date
-        const activeBookings = await Appointment.find({
-            clinicId,
-            bookingType: { $in: ['Admission', 'Emergency', 'IPD', 'EMERGENCY'] },
-            status: { $in: ['Confirmed', 'In-Progress', 'Admitted', 'Pending'] },
-            startDate: { $lte: checkDate },
-            endDate: { $gte: checkDate }
-        }).select('bedId bedNumber wardName').lean();
+        // 3. Calculate real-time Available, Occupied, Reserved (On Hold), and Maintenance counts per ward
+        const updatedWards = wards.map((ward) => {
+            const wardBeds = allBeds.filter(
+                (bed) => String(bed.wardId) === String(ward._id)
+            );
 
-        const bookedBedIds = new Set(activeBookings.map(b => b.bedId?.toString()).filter(Boolean));
-        const bookedBedNumbers = new Set(activeBookings.map(b => b.bedNumber).filter(Boolean));
-
-        // 3. Dynamically calculate available vs occupied count
-        const updatedWards = wards.map(ward => {
-            const totalBeds = Array.isArray(ward.beds) ? ward.beds.length : (ward.totalBeds || 0);
-            
-            let occupiedCount = 0;
-            if (Array.isArray(ward.beds)) {
-                occupiedCount = ward.beds.filter(bed => {
-                    const isIdBooked = bed._id && bookedBedIds.has(bed._id.toString());
-                    const isNumBooked = bed.bedNumber && bookedBedNumbers.has(bed.bedNumber);
-                    const isManuallyOccupied = bed.status === 'Occupied' || bed.status === 'Reserved' || bed.isOccupied === true;
-                    return isIdBooked || isNumBooked || isManuallyOccupied;
-                }).length;
-            }
-
-            const availableBedsCount = Math.max(0, totalBeds - occupiedCount);
+            const totalBeds = wardBeds.length > 0 ? wardBeds.length : (ward.totalBeds || 0);
+            const occupiedCount = wardBeds.filter((b) => b.status === 'Occupied').length;
+            const reservedCount = wardBeds.filter((b) => b.status === 'Reserved').length;
+            const maintenanceCount = wardBeds.filter((b) => b.status === 'Maintenance').length;
+            const availableBedsCount = wardBeds.length > 0
+                ? wardBeds.filter((b) => b.status === 'Available').length
+                : Math.max(0, totalBeds - occupiedCount - reservedCount - maintenanceCount);
 
             return {
                 ...ward,
                 totalBeds,
                 availableBeds: availableBedsCount,
                 occupiedBeds: occupiedCount,
-                availabilityText: `${availableBedsCount} of ${totalBeds} Free` // 👈 Frontend Badge (e.g. 7 of 8 Free)
+                reservedBeds: reservedCount,
+                maintenanceBeds: maintenanceCount,
+                availabilityText: `${availableBedsCount} of ${totalBeds} Free`,
+                statusSummaryText: `${occupiedCount} Occupied • ${reservedCount} On Hold • ${availableBedsCount} Free`
             };
         });
 
@@ -136,10 +130,9 @@ const getClinicWards = async (req, res) => {
     }
 };
 
-
 // ==========================================
-// 🛏️ GET BEDS IN CLINIC WARD (Frontend Safe & Real Patient Name Resolved)
-// Endpoint: GET /api/clinic/wards/:wardId/beds?startDate=...&endDate=...
+// 🛏️ 3. GET BEDS IN CLINIC WARD (Distinguishes Available / Reserved Hold / Occupied + Live Occupant & Timer)
+// Endpoint: GET /api/clinic/wards/:wardId/beds
 // ==========================================
 const getBedsInClinicWard = async (req, res) => {
     try {
@@ -157,62 +150,77 @@ const getBedsInClinicWard = async (req, res) => {
             return res.status(404).json({ success: false, message: "Ward not found." });
         }
 
-        // 2. Fetch Beds directly from Bed Collection
+        const resolvedClinicId = clinicId || ward.clinicId;
+
+        // 2. Auto-release expired holds before reading Bed grid
+        await syncClinicWardAndBedCapacity(resolvedClinicId, wardId);
+
+        // 3. Fetch Beds directly from Bed Collection
         const beds = await Bed.find({ wardId }).sort({ bedNumber: 1 }).lean();
 
-        // 3. Admission Date Range Calculation
         const start = startDate ? moment(startDate).startOf('day').toDate() : moment().startOf('day').toDate();
         const end = endDate ? moment(endDate).endOf('day').toDate() : moment(start).endOf('day').toDate();
 
-        // 4. Fetch Active Bookings for these beds
+        // 4. Fetch Active / Held Appointments for these beds
         const activeAppointments = await Appointment.find({
-            bedId: { $in: beds.map(b => b._id) },
+            bedId: { $in: beds.map((b) => b._id) },
             status: { $in: ['Confirmed', 'In-Progress', 'Admitted', 'Pending', 'Clinic-Pending', 'Discharge-Pending'] },
             $or: [
                 { startDate: { $lte: end }, endDate: { $gte: start } },
-                { status: { $in: ['Confirmed', 'In-Progress', 'Admitted'] } }
+                { status: { $in: ['Confirmed', 'In-Progress', 'Admitted', 'Clinic-Pending'] } }
             ]
         })
-        .select('bedId bedNumber bookingId status patients userId startDate endDate consultationType bookingType bookingReason')
-        .populate('userId', 'name phone email profilePic')
-        .sort({ updatedAt: -1 })
-        .lean();
+            .select('bedId bedNumber bookingId status paymentStatus totalAmount admissionHoldExpiresAt admissionHoldMinutes patients userId doctorId startDate endDate consultationType bookingType bookingReason')
+            .populate('userId', 'name phone email profilePic')
+            .populate('doctorId', 'name speciality cabinNumber')
+            .sort({ updatedAt: -1 })
+            .lean();
 
-        // Fast Lookup Map for active occupant by Bed ID
         const appointmentMap = {};
-        activeAppointments.forEach(appt => {
-            if (appt.bedId) {
+        activeAppointments.forEach((appt) => {
+            if (appt.bedId && !appointmentMap[appt.bedId.toString()]) {
                 appointmentMap[appt.bedId.toString()] = appt;
             }
         });
 
+        const now = new Date();
+
         // 5. STATUS & OCCUPANT MAPPING
-        const bedsList = beds.map(bed => {
-            const activeAppt = appointmentMap[bed._id.toString()];
+        const bedsList = beds.map((bed) => {
+            const activeAppt = appointmentMap[bed._id.toString()] || null;
+            const isPendingHoldAppt = Boolean(
+                activeAppt &&
+                activeAppt.status === 'Clinic-Pending' &&
+                activeAppt.paymentStatus === 'Pending'
+            );
 
             let finalStatus = 'Available';
-
             if (bed.status === 'Maintenance') {
                 finalStatus = 'Maintenance';
-            } else if (activeAppt || bed.status === 'Occupied') {
+            } else if (bed.status === 'Reserved' || isPendingHoldAppt) {
+                finalStatus = 'Reserved';
+            } else if (bed.status === 'Occupied' || activeAppt) {
                 finalStatus = 'Occupied';
-            } else if (bed.status === 'Reserved') {
-                finalStatus = 'Reserved'; 
             } else {
                 finalStatus = 'Available';
             }
 
-            // 👤 6. ATTACH OCCUPANT DETAILS (With Real Patient Name Resolution)
+            // Hold countdown details if Reserved
+            const holdExpiresAt = finalStatus === 'Reserved'
+                ? (activeAppt?.admissionHoldExpiresAt || bed.holdExpiresAt || null)
+                : null;
+            const remainingSeconds = holdExpiresAt
+                ? Math.max(0, Math.floor((new Date(holdExpiresAt).getTime() - now.getTime()) / 1000))
+                : 0;
+
             let occupantInfo = null;
             if (activeAppt) {
                 const mainPatient = (activeAppt.patients && activeAppt.patients[0]) || {};
 
-                // 🎯 REAL USER NAME RESOLVER:
                 let resolvedPatientName = mainPatient.patientName || activeAppt.userId?.name || "Patient";
                 const pNameLower = (mainPatient.patientName || "").trim().toLowerCase();
                 const pRelLower = (mainPatient.relation || "").trim().toLowerCase();
 
-                // Agar naam 'myself' / 'self' hai ya relation 'self' hai, toh account holder (userId.name) ka real naam use karein
                 const isSelfPlaceholder = pNameLower.includes("myself") || pNameLower === "self" || pRelLower === "self";
                 if (isSelfPlaceholder && activeAppt.userId?.name) {
                     resolvedPatientName = activeAppt.userId.name;
@@ -221,16 +229,26 @@ const getBedsInClinicWard = async (req, res) => {
                 occupantInfo = {
                     appointmentId: activeAppt._id,
                     bookingId: activeAppt.bookingId,
-                    patientName: resolvedPatientName, //  Real User Name (No "Myself (Primary Account)")
+                    patientName: resolvedPatientName,
                     phone: activeAppt.userId?.phone || "",
                     age: mainPatient.patientAge || null,
                     gender: mainPatient.gender || "Male",
                     relation: mainPatient.relation || "Self",
                     reasonForVisit: mainPatient.reasonForVisit || activeAppt.bookingReason || "",
+                    doctorName: activeAppt.doctorId?.name || null,
+                    doctorSpeciality: activeAppt.doctorId?.speciality || null,
                     startDate: activeAppt.startDate,
                     endDate: activeAppt.endDate,
                     appointmentStatus: activeAppt.status,
-                    bookingType: activeAppt.bookingType || "Admission"
+                    paymentStatus: activeAppt.paymentStatus || "Pending",
+                    depositPayable: activeAppt.totalAmount || 0,
+                    bookingType: activeAppt.bookingType || "Admission",
+                    isHoldActive: finalStatus === 'Reserved',
+                    holdExpiresAt,
+                    remainingSeconds,
+                    formattedRemainingTime: holdExpiresAt
+                        ? `${Math.floor(remainingSeconds / 60)}m ${remainingSeconds % 60}s`
+                        : null
                 };
             }
 
@@ -240,12 +258,15 @@ const getBedsInClinicWard = async (req, res) => {
                 bedNumber: bed.bedNumber,
                 pricePerDay: bed.pricePerDay || ward.pricePerDay || 600,
                 dailyCharge: bed.pricePerDay || ward.pricePerDay || 600,
+                isVentilatorAvailable: Boolean(bed.isVentilatorAvailable),
                 status: finalStatus,
                 isAvailable: finalStatus === 'Available',
                 isOccupied: finalStatus === 'Occupied',
                 isReserved: finalStatus === 'Reserved',
                 isMaintenance: finalStatus === 'Maintenance',
-                occupantInfo: occupantInfo
+                holdExpiresAt,
+                remainingSeconds,
+                occupantInfo
             };
         });
 
@@ -259,9 +280,10 @@ const getBedsInClinicWard = async (req, res) => {
                 type: ward.type,
                 wardType: ward.type,
                 pricePerDay: ward.pricePerDay || 600,
-                availableBedsCount: bedsList.filter(b => b.isAvailable).length,
-                occupiedBedsCount: bedsList.filter(b => b.isOccupied).length,
-                reservedBedsCount: bedsList.filter(b => b.isReserved).length,
+                availableBedsCount: bedsList.filter((b) => b.isAvailable).length,
+                occupiedBedsCount: bedsList.filter((b) => b.isOccupied).length,
+                reservedBedsCount: bedsList.filter((b) => b.isReserved).length,
+                maintenanceBedsCount: bedsList.filter((b) => b.isMaintenance).length,
                 totalBedsCount: bedsList.length,
                 beds: bedsList
             }
@@ -627,13 +649,15 @@ const assignDoctorToClinicAdmission = async (req, res) => {
 };
 
 // ==========================================
-// 11. GET ALL CLINIC ADMISSIONS / DAYCARE PATIENTS
+// 11. GET ALL CLINIC ADMISSIONS / DAYCARE PATIENTS (Auto-Syncs Expired Holds First)
 // Endpoint: GET /api/clinic/wards/admissions/all
 // ==========================================
 const getAllClinicAdmissions = async (req, res) => {
     try {
         const clinicId = req.user.id;
         const { status, bedBookingType } = req.query;
+
+        await syncClinicWardAndBedCapacity(clinicId);
 
         let query = {
             clinicId,
@@ -648,7 +672,7 @@ const getAllClinicAdmissions = async (req, res) => {
             .populate('doctorId', 'name speciality profileImage')
             .populate({
                 path: 'bedId',
-                select: 'bedNumber pricePerDay status',
+                select: 'bedNumber pricePerDay status isVentilatorAvailable holdExpiresAt',
                 populate: { path: 'wardId', select: 'name type' }
             })
             .sort({ createdAt: -1 });

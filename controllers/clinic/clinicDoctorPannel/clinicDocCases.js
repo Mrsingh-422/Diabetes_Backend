@@ -4,6 +4,8 @@ const Appointment = require('../../../models/Appointment');
 const Prescription = require('../../../models/Prescription');
 const Bed = require('../../../models/Bed');
 const Ward = require('../../../models/Ward');
+const ReferredToAnotherDoctor = require('../../../models/ReferredToAnotherDoctor');
+const Doctor = require('../../../models/Doctor');
 const { getOpdTokenQueueStatus } = require('../../../utils/opdTokenHelper');
 const { sendPushNotification } = require('../../../utils/notification');
 const mongoose = require('mongoose');
@@ -1702,6 +1704,449 @@ const getClinicDoctorReferredCaseById = async (req, res) => {
     }
 };
 
+// ==========================================
+// 13. PRIMARY DOCTOR TRANSFERS FULL IPD CASE TO ANOTHER CLINIC DOCTOR
+// @route   POST /api/clinic/doctor-panel/ipd/appointments/:id/transfer
+// @access  Private (Clinic Doctor)
+// ==========================================
+const transferClinicIpdPatient = async (req, res) => {
+    try {
+        const fromDoctorId = req.user.id;
+        const clinicId = req.user.clinicId || null;
+        const idCondition = buildIdCondition(req.params.id || req.body?.appointmentId);
+
+        if (!idCondition) {
+            return res.status(400).json({ success: false, message: "Appointment ID is required." });
+        }
+
+        const { toDoctorId, doctorId, reason = "", priority = 'Routine' } = req.body || {};
+        const targetDoctorId = toDoctorId || doctorId;
+
+        if (!targetDoctorId || !mongoose.Types.ObjectId.isValid(targetDoctorId)) {
+            return res.status(400).json({ success: false, message: "Valid toDoctorId is required." });
+        }
+
+        if (String(targetDoctorId) === String(fromDoctorId)) {
+            return res.status(400).json({ success: false, message: "You cannot transfer a case to yourself." });
+        }
+
+        const [appointment, targetDoctor] = await Promise.all([
+            Appointment.findOne({
+                $and: [
+                    idCondition,
+                    { doctorId: fromDoctorId },
+                    ...(clinicId ? [{ clinicId }] : []),
+                    { bookingType: 'Admission' }
+                ]
+            }),
+            Doctor.findOne({
+                _id: targetDoctorId,
+                ...(clinicId ? { clinicId } : {}),
+                isActive: true,
+                profileStatus: 'Approved'
+            }).select('name speciality dutyStatus cabinNumber')
+        ]);
+
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: "Active IPD admission not found under your care."
+            });
+        }
+
+        if (!targetDoctor) {
+            return res.status(404).json({
+                success: false,
+                message: "Target clinic doctor not found or not approved."
+            });
+        }
+
+        if (['Busy', 'Off Duty', 'On Leave'].includes(targetDoctor.dutyStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: `${targetDoctor.name} is currently '${targetDoctor.dutyStatus}' and unavailable for handover.`
+            });
+        }
+
+        const closedStatuses = ['Discharge-Pending', 'Completed', 'Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'];
+        if (closedStatuses.includes(appointment.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot transfer IPD case because status is '${appointment.status}'.`
+            });
+        }
+
+        const now = new Date();
+        appointment.pendingDoctorId = targetDoctor._id;
+
+        if (!Array.isArray(appointment.treatmentHistory)) {
+            appointment.treatmentHistory = [];
+        }
+
+        appointment.treatmentHistory.push({
+            fromDoctorId,
+            toDoctorId: targetDoctor._id,
+            action: 'Transfer-Initiated',
+            acceptanceStatus: 'Pending-Acceptance',
+            assignedAt: now,
+            acceptedAt: null,
+            notes: reason
+                ? `IPD handover requested to ${targetDoctor.name} (${priority}). Reason: ${String(reason).trim()}`
+                : `IPD case handover requested to ${targetDoctor.name}.`,
+            timestamp: now,
+            startTime: now,
+            endTime: null,
+            durationDisplay: "Awaiting Handover Acceptance"
+        });
+
+        await appointment.save();
+
+        sendPushNotification(
+            targetDoctor._id,
+            'doctor',
+            "Incoming IPD Case Transfer Request",
+            `${req.user.name} requested full IPD case transfer for #${appointment.bookingId} (${appointment.wardName || 'Ward'} - Bed ${appointment.bedNumber || ''}).`,
+            {
+                appointmentId: String(appointment._id),
+                bookingId: String(appointment.bookingId || ""),
+                type: "CLINIC_IPD_HANDOVER_REQUEST"
+            }
+        ).catch(() => {});
+
+        return res.status(200).json({
+            success: true,
+            message: `IPD case transfer request sent to ${targetDoctor.name}.`,
+            data: appointment
+        });
+    } catch (error) {
+        console.error("Transfer Clinic IPD Patient Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// 14. TARGET DOCTOR ACCEPTS OR REJECTS INCOMING IPD CASE TRANSFER
+// @route   PATCH /api/clinic/doctor-panel/ipd/appointments/:id/transfer/respond
+// @access  Private (Clinic Doctor)
+// ==========================================
+const respondToClinicIpdTransfer = async (req, res) => {
+    try {
+        const doctorId = req.user.id;
+        const clinicId = req.user.clinicId || null;
+        const idCondition = buildIdCondition(req.params.id || req.body?.appointmentId);
+
+        if (!idCondition) {
+            return res.status(400).json({ success: false, message: "Appointment ID is required." });
+        }
+
+        const rawAction = String(req.body?.action || req.body?.status || '').trim().toLowerCase();
+        let normalizedAction = null;
+        if (['accept', 'accepted'].includes(rawAction)) normalizedAction = 'Accepted';
+        else if (['reject', 'rejected', 'decline', 'declined'].includes(rawAction)) normalizedAction = 'Rejected';
+
+        if (!normalizedAction) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid action ('Accept' or 'Reject') is required."
+            });
+        }
+
+        const reason = String(req.body?.reason || req.body?.rejectionReason || req.body?.notes || '').trim();
+        if (normalizedAction === 'Rejected' && !reason) {
+            return res.status(400).json({
+                success: false,
+                message: "Rejection reason is mandatory when rejecting a case transfer."
+            });
+        }
+
+        const appointment = await Appointment.findOne({
+            $and: [
+                idCondition,
+                { pendingDoctorId: doctorId },
+                ...(clinicId ? [{ clinicId }] : []),
+                { bookingType: 'Admission' }
+            ]
+        }).populate('doctorId', 'name speciality');
+
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: "Pending IPD transfer request not found for you."
+            });
+        }
+
+        const now = new Date();
+        const previousDoctorId = appointment.doctorId?._id || appointment.doctorId || null;
+        const previousDoctorName = appointment.doctorId?.name || "Previous Doctor";
+
+        if (!Array.isArray(appointment.treatmentHistory)) {
+            appointment.treatmentHistory = [];
+        }
+
+        if (normalizedAction === 'Accepted') {
+            let updatedTransferLog = false;
+
+            for (let i = appointment.treatmentHistory.length - 1; i >= 0; i--) {
+                const logItem = appointment.treatmentHistory[i];
+                if (!logItem) continue;
+
+                if (logItem.action === 'Transfer-Initiated' && String(logItem.toDoctorId) === String(doctorId) && !logItem.acceptedAt) {
+                    const waitStr = formatShiftDuration(logItem.assignedAt || logItem.timestamp, now);
+                    logItem.action = 'Transfer-Accepted';
+                    logItem.acceptanceStatus = 'Accepted';
+                    logItem.acceptedAt = now;
+                    logItem.unacceptedWaitDuration = waitStr;
+                    logItem.durationDisplay = "Active Duty";
+                    logItem.notes = reason
+                        ? `${logItem.notes} | [Accepted by ${req.user.name} after ${waitStr}: ${reason}]`
+                        : `${logItem.notes} | [Handover accepted by ${req.user.name} after ${waitStr}]`;
+                    updatedTransferLog = true;
+                } else if (!logItem.endTime && String(logItem.toDoctorId) !== String(doctorId)) {
+                    const startRef = logItem.acceptedAt || logItem.startTime || logItem.timestamp;
+                    logItem.endTime = now;
+                    logItem.acceptanceStatus = 'Completed';
+                    logItem.durationDisplay = `${formatShiftDuration(startRef, now)} (Handed over to ${req.user.name})`;
+                }
+            }
+
+            if (!updatedTransferLog) {
+                appointment.treatmentHistory.push({
+                    fromDoctorId: previousDoctorId,
+                    toDoctorId: doctorId,
+                    action: 'Transfer-Accepted',
+                    acceptanceStatus: 'Accepted',
+                    assignedAt: now,
+                    acceptedAt: now,
+                    unacceptedWaitDuration: "0 mins",
+                    notes: reason || `Handover accepted by ${req.user.name} from ${previousDoctorName}.`,
+                    timestamp: now,
+                    startTime: now,
+                    endTime: null,
+                    durationDisplay: "Active Duty"
+                });
+            }
+
+            appointment.doctorId = doctorId;
+            appointment.pendingDoctorId = null;
+            appointment.doctorAcceptanceStatus = 'Accepted';
+            appointment.doctorRespondedAt = now;
+            appointment.status = 'In-Progress';
+            await appointment.save();
+
+            Promise.allSettled([
+                previousDoctorId ? sendPushNotification(
+                    previousDoctorId,
+                    'doctor',
+                    "IPD Handover Accepted",
+                    `${req.user.name} accepted your IPD transfer for case #${appointment.bookingId}.`,
+                    { appointmentId: String(appointment._id), type: 'HANDOVER_ACCEPTED' }
+                ) : Promise.resolve(),
+                appointment.userId ? sendPushNotification(
+                    appointment.userId,
+                    'user',
+                    "Attending Doctor Updated",
+                    `${req.user.name} has taken over your inpatient care for #${appointment.bookingId}.`,
+                    { appointmentId: String(appointment._id), type: 'DOCTOR_SHIFT_UPDATED' }
+                ) : Promise.resolve()
+            ]).catch(() => {});
+
+            return res.status(200).json({
+                success: true,
+                action: 'Accepted',
+                message: `IPD case transfer accepted. You are now the lead attending doctor for #${appointment.bookingId}.`,
+                data: appointment
+            });
+        }
+
+        // Reject transfer -> keep original primary doctor active & clear pendingDoctorId
+        for (let i = appointment.treatmentHistory.length - 1; i >= 0; i--) {
+            const logItem = appointment.treatmentHistory[i];
+            if (logItem && logItem.action === 'Transfer-Initiated' && String(logItem.toDoctorId) === String(doctorId) && !logItem.endTime) {
+                const waitStr = formatShiftDuration(logItem.assignedAt || logItem.timestamp, now);
+                logItem.action = 'Transfer-Rejected';
+                logItem.acceptanceStatus = 'Rejected-By-Doctor';
+                logItem.endTime = now;
+                logItem.unacceptedWaitDuration = waitStr;
+                logItem.rejectionReason = reason;
+                logItem.durationDisplay = `Declined after ${waitStr} (Reason: ${reason})`;
+                logItem.notes = `${logItem.notes || ''} | [Declined by ${req.user.name}: ${reason}]`;
+                break;
+            }
+        }
+
+        appointment.pendingDoctorId = null;
+        await appointment.save();
+
+        if (previousDoctorId) {
+            sendPushNotification(
+                previousDoctorId,
+                'doctor',
+                "IPD Case Transfer Declined",
+                `${req.user.name} declined transfer for #${appointment.bookingId}. Reason: "${reason}".`,
+                { appointmentId: String(appointment._id), type: 'HANDOVER_REJECTED' }
+            ).catch(() => {});
+        }
+
+        return res.status(200).json({
+            success: true,
+            action: 'Rejected',
+            rejectionReason: reason,
+            message: `IPD case transfer declined. Case remains under ${previousDoctorName}.`,
+            data: appointment
+        });
+    } catch (error) {
+        console.error("Respond Clinic IPD Transfer Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// 15. PRIMARY DOCTOR COMPLETES IPD TREATMENT (Moves to 'Discharge-Pending' for Clinic Final Billing)
+// @route   PATCH /api/clinic/doctor-panel/ipd/appointments/:id/complete
+// @access  Private (Clinic Doctor — Primary Doctor Only)
+// ==========================================
+const completeClinicIpdCaseByDoctor = async (req, res) => {
+    try {
+        const doctorId = req.user.id;
+        const clinicId = req.user.clinicId || null;
+        const idCondition = buildIdCondition(req.params.id || req.body?.appointmentId);
+
+        if (!idCondition) {
+            return res.status(400).json({ success: false, message: "Appointment ID is required." });
+        }
+
+        const {
+            diagnosis,
+            investigation,
+            treatmentResult,
+            dischargeNote,
+            conditionDuringAdmission,
+            conditionDuringDischarge,
+            dateOfSurgery
+        } = req.body || {};
+
+        const appointment = await Appointment.findOne({
+            $and: [
+                idCondition,
+                { doctorId },
+                ...(clinicId ? [{ clinicId }] : []),
+                { bookingType: 'Admission' }
+            ]
+        }).populate('bedId', 'bedNumber pricePerDay');
+
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: "IPD admission not found or only the primary attending doctor can mark it complete for discharge."
+            });
+        }
+
+        if (['Discharge-Pending', 'Completed'].includes(appointment.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `IPD case is already '${appointment.status}'.`
+            });
+        }
+
+        const now = new Date();
+        if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
+
+        if (diagnosis !== undefined) appointment.clinicalSummary.diagnosis = String(diagnosis).trim();
+        if (investigation !== undefined) appointment.clinicalSummary.investigation = String(investigation).trim();
+        if (treatmentResult !== undefined) appointment.clinicalSummary.treatmentResult = String(treatmentResult).trim();
+        if (dischargeNote !== undefined) appointment.clinicalSummary.dischargeNote = String(dischargeNote).trim();
+        if (conditionDuringAdmission !== undefined) appointment.clinicalSummary.conditionDuringAdmission = String(conditionDuringAdmission).trim();
+        if (conditionDuringDischarge !== undefined) appointment.clinicalSummary.conditionDuringDischarge = String(conditionDuringDischarge).trim();
+        if (dateOfSurgery) appointment.clinicalSummary.dateOfSurgery = new Date(dateOfSurgery);
+        appointment.clinicalSummary.dischargedAt = now;
+
+        // Close open shift in treatmentHistory & log Discharged
+        if (!Array.isArray(appointment.treatmentHistory)) {
+            appointment.treatmentHistory = [];
+        }
+
+        if (appointment.treatmentHistory.length > 0) {
+            const lastLog = appointment.treatmentHistory[appointment.treatmentHistory.length - 1];
+            if (lastLog && !lastLog.endTime) {
+                const startRef = lastLog.acceptedAt || lastLog.startTime || lastLog.timestamp;
+                lastLog.endTime = now;
+                lastLog.acceptanceStatus = 'Completed';
+                lastLog.durationDisplay = `${formatShiftDuration(startRef, now)} (Treatment Completed)`;
+            }
+        }
+
+        appointment.treatmentHistory.push({
+            fromDoctorId: doctorId,
+            toDoctorId: doctorId,
+            action: 'Discharged',
+            acceptanceStatus: 'Completed',
+            assignedAt: now,
+            acceptedAt: now,
+            endTime: now,
+            unacceptedWaitDuration: "0 mins",
+            durationDisplay: "Sent to Clinic for Final Billing & Discharge",
+            notes: `IPD treatment completed by ${req.user.name}. Ready for Clinic billing settlement.`,
+            timestamp: now,
+            startTime: now
+        });
+
+        // Close any open Accepted/In-Progress bedside doctor phases
+        if (Array.isArray(appointment.bedsideCareTeam)) {
+            appointment.bedsideCareTeam.forEach((member) => {
+                if (['Accepted', 'In-Progress'].includes(member.status)) {
+                    member.status = 'Completed';
+                    member.endTime = now;
+                    member.durationDisplay = member.startTime
+                        ? formatShiftDuration(member.startTime, now)
+                        : "Completed on Discharge";
+                }
+            });
+            appointment.markModified('bedsideCareTeam');
+        }
+
+        appointment.status = 'Discharge-Pending';
+        await appointment.save();
+
+        // Calculate 24-hour stay billing preview for Clinic Reception
+        const perDayBedPrice = Number(appointment.bedId?.pricePerDay || 500);
+        const checkIn = moment(appointment.startDate || appointment.createdAt);
+        const exactHours = Number(Math.max(0, moment(now).diff(checkIn) / (1000 * 60 * 60)).toFixed(1));
+        const actualStayDays = Math.max(1, Math.ceil(exactHours / 24));
+        const actualBedCharge = actualStayDays * perDayBedPrice;
+        const depositPaid = appointment.paymentStatus === 'Paid' ? Number(appointment.totalAmount || 0) : 0;
+        const doctorFee = Number(appointment.pricingBreakdown?.baseFee || 0);
+        const totalBillEstimate = actualBedCharge + doctorFee;
+
+        if (appointment.userId) {
+            sendPushNotification(
+                appointment.userId,
+                'user',
+                "IPD Treatment Completed — Ready for Discharge",
+                `${req.user.name} has completed your inpatient treatment (#${appointment.bookingId}). Please visit Clinic Reception for final billing clearance.`,
+                { appointmentId: String(appointment._id), bookingId: String(appointment.bookingId), type: "CLINIC_IPD_DISCHARGE_PENDING" }
+            ).catch(() => {});
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: `IPD treatment completed for #${appointment.bookingId}. Case moved to 'Discharge-Pending' for Clinic final billing.`,
+            billingPreview: {
+                actualStayDays,
+                exactStayHours: exactHours,
+                bedPricePerDay: perDayBedPrice,
+                actualBedCharge,
+                depositAlreadyPaid: depositPaid,
+                estimatedTotalBill: totalBillEstimate,
+                pendingBalanceToCollect: Math.max(0, totalBillEstimate - depositPaid),
+                refundDueToUser: Math.max(0, depositPaid - totalBillEstimate)
+            },
+            data: appointment
+        });
+    } catch (error) {
+        console.error("Complete Clinic IPD Case Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = {
     getClinicDoctorOpdList,
     getClinicDoctorOpdById,
@@ -1714,5 +2159,8 @@ module.exports = {
     recallSkippedClinicOpdToken,
     startClinicIpdPatient,
     getClinicDoctorReferredCasesList,
-    getClinicDoctorReferredCaseById
+    getClinicDoctorReferredCaseById,
+    transferClinicIpdPatient,
+    respondToClinicIpdTransfer,
+    completeClinicIpdCaseByDoctor
 };

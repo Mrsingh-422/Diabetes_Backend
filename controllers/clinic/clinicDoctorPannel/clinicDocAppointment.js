@@ -1522,7 +1522,7 @@ const getClinicDoctorLabTests = async (req, res) => {
 };
 
 // ==========================================
-// 8. PRESCRIBE PATIENT IN OPD (Proper Medicine Doses, Time Schedule & doctorSuggestions)
+// 8. PRESCRIBE PATIENT (Allows Primary Doctor AND Accepted/In-Progress Bedside Doctor)
 // @route   POST /api/clinic/doctor-panel/appointments/:id/prescribe
 // ==========================================
 const prescribeClinicAppointment = async (req, res) => {
@@ -1536,26 +1536,43 @@ const prescribeClinicAppointment = async (req, res) => {
             return res.status(400).json({ success: false, message: "appointmentId is required." });
         }
 
+        // Allow Primary Doctor OR Accepted/In-Progress Bedside Doctor
         const appointment = await Appointment.findOne({
-            ...idQuery,
-            doctorId,
-            ...(clinicId ? { clinicId } : {})
+            $and: [
+                idQuery,
+                ...(clinicId ? [{ clinicId }] : []),
+                {
+                    $or: [
+                        { doctorId },
+                        {
+                            bedsideCareTeam: {
+                                $elemMatch: {
+                                    doctorId: new mongoose.Types.ObjectId(doctorId),
+                                    status: { $in: ['Accepted', 'In-Progress'] }
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
         }).populate('userId', 'name phone');
 
         if (!appointment) {
             return res.status(404).json({
                 success: false,
-                message: "Appointment not found or not assigned to you."
+                message: "Appointment not found or you are not authorized to prescribe on this case."
             });
         }
 
-        const closedStatuses = ['Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'];
+        const closedStatuses = ['Completed', 'Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'];
         if (closedStatuses.includes(appointment.status)) {
             return res.status(400).json({
                 success: false,
                 message: `Cannot prescribe because appointment is '${appointment.status}'.`
             });
         }
+
+        const isPrimaryDoctor = Boolean(appointment.doctorId && String(appointment.doctorId) === String(doctorId));
 
         const {
             chiefComplaints,
@@ -1652,24 +1669,46 @@ const prescribeClinicAppointment = async (req, res) => {
             additionalNotes: additionalNotes || ""
         });
 
-        if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
-        if (chiefComplaints) appointment.clinicalSummary.chiefComplaint = chiefComplaints;
-        if (parsedDiagnosis.length > 0) appointment.clinicalSummary.diagnosis = parsedDiagnosis.join(', ');
-        if (resolvedSuggestions) {
-            appointment.clinicalSummary.doctorSuggestions = resolvedSuggestions;
-            appointment.clinicalSummary.investigation = advisedInvestigations || resolvedSuggestions;
-        }
-        if (resolvedAdvice) appointment.clinicalSummary.treatmentResult = resolvedAdvice;
-        if (parsedVitals) appointment.clinicalSummary.vitals = parsedVitals;
+        if (isPrimaryDoctor) {
+            if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
+            if (chiefComplaints) appointment.clinicalSummary.chiefComplaint = chiefComplaints;
+            if (parsedDiagnosis.length > 0) appointment.clinicalSummary.diagnosis = parsedDiagnosis.join(', ');
+            if (resolvedSuggestions) {
+                appointment.clinicalSummary.doctorSuggestions = resolvedSuggestions;
+                appointment.clinicalSummary.investigation = advisedInvestigations || resolvedSuggestions;
+            }
+            if (resolvedAdvice) appointment.clinicalSummary.treatmentResult = resolvedAdvice;
+            if (parsedVitals) appointment.clinicalSummary.vitals = parsedVitals;
 
-        appointment.prescriptionId = newPrescription._id;
+            appointment.prescriptionId = newPrescription._id;
 
-        const shouldComplete = markCompleted === true || markCompleted === 'true';
-        if (shouldComplete) {
-            appointment.status = 'Completed';
-            appointment.clinicalSummary.dischargedAt = new Date();
-        } else if (['Pending', 'Clinic-Pending', 'Confirmed'].includes(appointment.status)) {
-            appointment.status = 'In-Progress';
+            const shouldComplete = markCompleted === true || markCompleted === 'true';
+            if (shouldComplete && appointment.bookingType === 'Appointment') {
+                appointment.status = 'Completed';
+                appointment.clinicalSummary.dischargedAt = new Date();
+            } else if (['Pending', 'Clinic-Pending', 'Confirmed'].includes(appointment.status)) {
+                appointment.status = 'In-Progress';
+            }
+        } else {
+            // Bedside doctor prescribed -> mark bedside shift In-Progress & log medicines
+            const careEntry = appointment.bedsideCareTeam.find(
+                (m) => m.doctorId && String(m.doctorId) === String(doctorId)
+            );
+            if (careEntry) {
+                careEntry.status = 'In-Progress';
+                careEntry.startTime = careEntry.startTime || new Date();
+                if (!Array.isArray(careEntry.recommendedMedicines)) careEntry.recommendedMedicines = [];
+                parsedMedicines.forEach((pm) => {
+                    careEntry.recommendedMedicines.push({
+                        name: pm.name,
+                        doseInterval: pm.doseInterval,
+                        duration: pm.duration,
+                        instructions: pm.instructions,
+                        addedAt: new Date()
+                    });
+                });
+                appointment.markModified('bedsideCareTeam');
+            }
         }
 
         await appointment.save();
@@ -1679,7 +1718,7 @@ const prescribeClinicAppointment = async (req, res) => {
                 appointment.userId._id,
                 'user',
                 "Prescription Added",
-                `${req.user.name} has added your prescription for appointment #${appointment.bookingId}.`,
+                `${req.user.name} has added a prescription for appointment #${appointment.bookingId}.`,
                 {
                     appointmentId: String(appointment._id),
                     prescriptionId: String(newPrescription._id),
@@ -1690,9 +1729,8 @@ const prescribeClinicAppointment = async (req, res) => {
 
         return res.status(201).json({
             success: true,
-            message: shouldComplete
-                ? `Prescription saved and appointment #${appointment.bookingId} marked Completed.`
-                : `Prescription saved for appointment #${appointment.bookingId}. You can now send to Pharmacy, Lab, Admission, or Secondary Doctor.`,
+            prescribedByRole: isPrimaryDoctor ? 'Primary-Doctor' : 'Bedside-Doctor',
+            message: `Prescription saved for appointment #${appointment.bookingId}.`,
             prescriptionId: newPrescription._id,
             data: {
                 prescription: newPrescription,
@@ -2515,7 +2553,7 @@ const addSecondaryDoctorOrOpinion = async (req, res) => {
 };
 
 // ==========================================
-// 15. SECONDARY DOCTOR RESPONDS TO REQUEST (Accept / Reject)
+// 15. BEDSIDE / SECONDARY DOCTOR RESPONDS TO REQUEST (Accept / Reject)
 // @route   PATCH /api/clinic/doctor-panel/appointments/:id/secondary-doctor/respond
 // ==========================================
 const respondToSecondaryDoctorRequest = async (req, res) => {
@@ -2544,36 +2582,43 @@ const respondToSecondaryDoctorRequest = async (req, res) => {
         if (cleanStatus === 'Rejected' && !rejectionReason) {
             return res.status(400).json({
                 success: false,
-                message: "rejectionReason is mandatory when rejecting a secondary consultation request."
+                message: "rejectionReason is mandatory when rejecting a bedside request."
             });
         }
 
         const appointment = await Appointment.findOne({
-            ...idQuery,
-            ...(clinicId ? { clinicId } : {}),
-            bedsideCareTeam: {
-                $elemMatch: {
-                    doctorId: new mongoose.Types.ObjectId(secondaryDoctorId),
-                    status: 'Pending'
+            $and: [
+                idQuery,
+                ...(clinicId ? [{ clinicId }] : []),
+                {
+                    bedsideCareTeam: {
+                        $elemMatch: {
+                            doctorId: new mongoose.Types.ObjectId(secondaryDoctorId),
+                            status: 'Pending'
+                        }
+                    }
                 }
-            }
+            ]
         });
 
         if (!appointment) {
             return res.status(404).json({
                 success: false,
-                message: "No pending secondary doctor / opinion request found for you on this appointment."
+                message: "No pending bedside / secondary doctor request found for you on this appointment."
             });
         }
 
+        const now = new Date();
         const careEntry = appointment.bedsideCareTeam.find(
             (m) => m.doctorId && String(m.doctorId) === String(secondaryDoctorId)
         );
 
         careEntry.status = cleanStatus;
-        careEntry.respondedAt = new Date();
+        careEntry.respondedAt = now;
         if (cleanStatus === 'Rejected') {
             careEntry.rejectionReason = rejectionReason;
+        } else if (cleanStatus === 'Accepted') {
+            careEntry.startTime = now;
         }
 
         appointment.markModified('bedsideCareTeam');
@@ -2583,8 +2628,8 @@ const respondToSecondaryDoctorRequest = async (req, res) => {
             sendPushNotification(
                 appointment.doctorId,
                 'doctor',
-                `Secondary Doctor ${cleanStatus}`,
-                `${req.user.name} ${cleanStatus.toLowerCase()} your consultation request for #${appointment.bookingId}.`,
+                `Bedside Doctor ${cleanStatus}`,
+                `${req.user.name} ${cleanStatus.toLowerCase()} your bedside request for #${appointment.bookingId}.`,
                 {
                     appointmentId: String(appointment._id),
                     type: "SECONDARY_DOCTOR_RESPONDED"
@@ -2594,7 +2639,7 @@ const respondToSecondaryDoctorRequest = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Consultation request ${cleanStatus.toLowerCase()} successfully.`,
+            message: `Bedside consultation request ${cleanStatus.toLowerCase()} successfully.`,
             data: careEntry
         });
     } catch (error) {
@@ -2604,7 +2649,7 @@ const respondToSecondaryDoctorRequest = async (req, res) => {
 };
 
 // ==========================================
-// 16. SECONDARY DOCTOR SUBMITS CLINICAL OPINION / FEEDBACK
+// 16. BEDSIDE / SECONDARY DOCTOR SUBMITS TREATMENT OPINION, VITALS & MEDICINES
 // @route   POST /api/clinic/doctor-panel/appointments/:id/secondary-doctor/opinion
 // ==========================================
 const submitSecondaryDoctorOpinion = async (req, res) => {
@@ -2623,6 +2668,7 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
             patientCondition = "Stable",
             priorityRating = "Routine",
             vitals,
+            recommendedMedicines,
             markCompleted = false
         } = req.body || {};
 
@@ -2630,28 +2676,33 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
         if (!finalObservation) {
             return res.status(400).json({
                 success: false,
-                message: "Clinical observation or opinion text is required."
+                message: "Clinical observation or treatment note is required."
             });
         }
 
         const appointment = await Appointment.findOne({
-            ...idQuery,
-            ...(clinicId ? { clinicId } : {}),
-            bedsideCareTeam: {
-                $elemMatch: {
-                    doctorId: new mongoose.Types.ObjectId(secondaryDoctorId),
-                    status: { $in: ['Accepted', 'In-Progress'] }
+            $and: [
+                idQuery,
+                ...(clinicId ? [{ clinicId }] : []),
+                {
+                    bedsideCareTeam: {
+                        $elemMatch: {
+                            doctorId: new mongoose.Types.ObjectId(secondaryDoctorId),
+                            status: { $in: ['Accepted', 'In-Progress'] }
+                        }
+                    }
                 }
-            }
+            ]
         });
 
         if (!appointment) {
             return res.status(404).json({
                 success: false,
-                message: "Accepted secondary consultation record not found for you on this appointment."
+                message: "Accepted bedside consultation record not found for you on this appointment."
             });
         }
 
+        const now = new Date();
         const careEntry = appointment.bedsideCareTeam.find(
             (m) => m.doctorId && String(m.doctorId) === String(secondaryDoctorId)
         );
@@ -2681,11 +2732,39 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
             patientCondition: String(patientCondition || "Stable").trim(),
             priorityRating: String(priorityRating || "Routine").trim(),
             vitals: parsedVitals,
-            submittedAt: new Date()
+            submittedAt: now
         });
 
+        if (recommendedMedicines) {
+            let medsArr = recommendedMedicines;
+            if (typeof recommendedMedicines === 'string') {
+                try { medsArr = JSON.parse(recommendedMedicines); } catch (e) { medsArr = []; }
+            }
+            if (Array.isArray(medsArr)) {
+                if (!Array.isArray(careEntry.recommendedMedicines)) careEntry.recommendedMedicines = [];
+                medsArr.forEach((m) => {
+                    if (m && m.name) {
+                        careEntry.recommendedMedicines.push({
+                            name: String(m.name).trim(),
+                            doseInterval: String(m.doseInterval || m.dose || "").trim(),
+                            duration: String(m.duration || "").trim(),
+                            instructions: String(m.instructions || "").trim(),
+                            addedAt: now
+                        });
+                    }
+                });
+            }
+        }
+
         const shouldComplete = markCompleted === true || markCompleted === 'true';
-        careEntry.status = shouldComplete ? 'Completed' : 'In-Progress';
+        careEntry.startTime = careEntry.startTime || now;
+        if (shouldComplete) {
+            careEntry.status = 'Completed';
+            careEntry.endTime = now;
+            careEntry.durationDisplay = formatShiftDuration(careEntry.startTime, now);
+        } else {
+            careEntry.status = 'In-Progress';
+        }
 
         appointment.markModified('bedsideCareTeam');
         await appointment.save();
@@ -2694,8 +2773,8 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
             sendPushNotification(
                 appointment.doctorId,
                 'doctor',
-                "New Specialist Opinion Added",
-                `${req.user.name} submitted an opinion for appointment #${appointment.bookingId}.`,
+                "Bedside Treatment Update",
+                `${req.user.name} submitted bedside treatment/opinion for #${appointment.bookingId}.`,
                 {
                     appointmentId: String(appointment._id),
                     type: "SECONDARY_DOCTOR_OPINION_ADDED"
@@ -2706,8 +2785,8 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: shouldComplete
-                ? "Opinion submitted and secondary consultation marked Completed."
-                : "Opinion / clinical feedback submitted successfully.",
+                ? "Bedside treatment submitted and your bedside phase marked Completed."
+                : "Bedside opinion / treatment recorded successfully.",
             data: careEntry
         });
     } catch (error) {
@@ -2715,6 +2794,7 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // ==========================================
 // 17. COMPLETE CLINIC CONSULTATION (Alerts Next Waiting OPD Token)

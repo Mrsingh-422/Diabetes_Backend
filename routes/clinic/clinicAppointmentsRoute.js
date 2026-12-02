@@ -16,7 +16,9 @@ const {
     confirmAndPayReferredCase,
     getClinicPendingAdmissionHolds,
     collectClinicAdmissionCounterPayment,
-    switchClinicHeldBedAtCounter
+    switchClinicHeldBedAtCounter,
+    getClinicPendingIpdSettlements,
+    settleAndDischargeClinicIpd
 } = require('../../controllers/clinic/clinicAppointments');
 
 // Base URL: /api/clinic/booking
@@ -43,5 +45,8 @@ router.post('/referred-cases/:referralId/confirm-and-pay', protect('clinic'), co
 router.get('/admissions/pending-holds', protect('clinic'), getClinicPendingAdmissionHolds);
 router.patch('/admission/collect-payment/:id', protect('clinic'), collectClinicAdmissionCounterPayment);
 router.patch('/admission/switch-bed/:id', protect('clinic'), switchClinicHeldBedAtCounter);
+
+router.get('/ipd/pending-settlements', protect('clinic'), getClinicPendingIpdSettlements);
+router.patch('/ipd/settle-and-discharge/:id', protect('clinic'), settleAndDischargeClinicIpd);
 
 module.exports = router;

@@ -15,7 +15,10 @@ const {
     recallSkippedClinicOpdToken,
     startClinicIpdPatient,
     getClinicDoctorReferredCasesList,
-    getClinicDoctorReferredCaseById
+    getClinicDoctorReferredCaseById,
+    transferClinicIpdPatient,
+    respondToClinicIpdTransfer,
+    completeClinicIpdCaseByDoctor
 } = require('../../../controllers/clinic/clinicDoctorPannel/clinicDocCases');
 
 // Base Route: /api/clinic/doctor-panel
@@ -30,7 +33,10 @@ router.patch('/opd/recall-token/:id', protect('clinic-doctor'), recallSkippedCli
 
 // --- REFERRED CASES ONLY (Booked via Clinic Reception for this Doctor) ---
 router.get('/referred/appointments', protect('clinic-doctor'), getClinicDoctorReferredCasesList);
+
+// not needed router.get('/referred/appointments/:id', protect('clinic-doctor'), getClinicDoctorReferredCaseById);
 router.get('/referred/appointments/:id', protect('clinic-doctor'), getClinicDoctorReferredCaseById);
+
 
 // --- IPD (Ward / Bed Admissions) ---
 router.get('/ipd/appointments', protect('clinic-doctor'), getClinicDoctorIpdList);
@@ -42,5 +48,10 @@ router.patch('/ipd/appointments/:id/start', protect('clinic-doctor'), startClini
 // --- EMERGENCY ---
 router.get('/emergency/appointments', protect('clinic-doctor'), getClinicDoctorEmergencyList);
 router.get('/emergency/appointments/:id', protect('clinic-doctor'), getClinicDoctorEmergencyById);
+
+
+router.post('/ipd/appointments/:id/transfer', protect('clinic-doctor'), transferClinicIpdPatient);
+router.patch('/ipd/appointments/:id/transfer/respond', protect('clinic-doctor'), respondToClinicIpdTransfer);
+router.patch('/ipd/appointments/:id/complete', protect('clinic-doctor'), completeClinicIpdCaseByDoctor);
 
 module.exports = router;

@@ -181,7 +181,41 @@ const appointmentSchema = new mongoose.Schema({
         conditionDuringDischarge: { type: String, default: "" },
         dischargeSummaryPdf: { type: String, default: null }
     },
-
+    
+    // --- SECONDARY DOCTORS / BEDSIDE CARE TEAM ---
+    bedsideCareTeam: [{
+        doctorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', required: true },
+        roleType: { type: String, enum: ['Secondary-Doctor', 'Second-Opinion'], default: 'Secondary-Doctor' },
+        status: { type: String, enum: ['Pending', 'Accepted', 'In-Progress', 'Completed', 'Rejected'], default: 'Pending' },
+        requestReason: { type: String, default: "" },
+        patientConditionAtRequest: { type: String, default: "" },
+        priority: { type: String, enum: ['Most Urgent', 'Urgent', 'Routine'], default: 'Routine' },
+        rejectionReason: { type: String, default: "" },
+        startTime: { type: Date, default: null },
+        endTime: { type: Date, default: null },
+        durationDisplay: { type: String, default: "" },
+        recommendedMedicines: [{
+            name: { type: String, default: "" },
+            doseInterval: { type: String, default: "" },
+            duration: { type: String, default: "" },
+            instructions: { type: String, default: "" },
+            addedAt: { type: Date, default: Date.now }
+        }],
+        specialistFeedback: [{
+            observation: { type: String, default: "" },
+            patientCondition: { type: String, default: "" },
+            priorityRating: { type: String, default: "" },
+            vitals: {
+                bp: { type: String, default: "" },
+                pulse: { type: String, default: "" },
+                temp: { type: String, default: "" },
+                spo2: { type: String, default: "" }
+            },
+            submittedAt: { type: Date, default: Date.now }
+        }],
+        requestedAt: { type: Date, default: Date.now },
+        respondedAt: { type: Date, default: null }
+    }],
     // --- CLINIC PHARMACY REFERRAL (Direct Read-Only Display to Clinic Pharmacy) ---
     clinicPharmacyReferral: {
         pharmacyId: { type: mongoose.Schema.Types.ObjectId, ref: 'Pharmacy', default: null },
