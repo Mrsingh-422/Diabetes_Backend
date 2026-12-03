@@ -2094,7 +2094,7 @@ const respondToClinicIpdTransfer = async (req, res) => {
 };
 
 // ==========================================
-// 15. PRIMARY DOCTOR COMPLETES IPD TREATMENT (Moves to 'Discharge-Pending' for Clinic Final Billing)
+// 15. PRIMARY DOCTOR COMPLETES IPD TREATMENT (Frees Doctor & Moves to 'Discharge-Pending')
 // @route   PATCH /api/clinic/doctor-panel/ipd/appointments/:id/complete
 // @access  Private (Clinic Doctor — Primary Doctor Only)
 // ==========================================
@@ -2142,6 +2142,7 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
         }
 
         const now = new Date();
+        appointment.pendingDoctorId = null;
         if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
 
         if (diagnosis !== undefined) appointment.clinicalSummary.diagnosis = String(diagnosis).trim();
@@ -2153,20 +2154,19 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
         if (dateOfSurgery) appointment.clinicalSummary.dateOfSurgery = new Date(dateOfSurgery);
         appointment.clinicalSummary.dischargedAt = now;
 
-        // Close open shift in treatmentHistory & log Discharged
+        // Close ALL open shifts in treatmentHistory & record Discharged
         if (!Array.isArray(appointment.treatmentHistory)) {
             appointment.treatmentHistory = [];
         }
 
-        if (appointment.treatmentHistory.length > 0) {
-            const lastLog = appointment.treatmentHistory[appointment.treatmentHistory.length - 1];
-            if (lastLog && !lastLog.endTime) {
-                const startRef = lastLog.acceptedAt || lastLog.startTime || lastLog.timestamp;
-                lastLog.endTime = now;
-                lastLog.acceptanceStatus = 'Completed';
-                lastLog.durationDisplay = `${formatShiftDuration(startRef, now)} (Treatment Completed)`;
+        appointment.treatmentHistory.forEach((shift) => {
+            if (shift && !shift.endTime) {
+                const startRef = shift.acceptedAt || shift.startTime || shift.timestamp;
+                shift.endTime = now;
+                shift.acceptanceStatus = 'Completed';
+                shift.durationDisplay = `${formatShiftDuration(startRef, now)} (Treatment Completed)`;
             }
-        }
+        });
 
         appointment.treatmentHistory.push({
             fromDoctorId: doctorId,
@@ -2183,10 +2183,10 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
             startTime: now
         });
 
-        // Close any open Accepted/In-Progress bedside doctor phases
+        // Close ALL open bedsideCareTeam entries so bedside doctors are also free
         if (Array.isArray(appointment.bedsideCareTeam)) {
             appointment.bedsideCareTeam.forEach((member) => {
-                if (['Accepted', 'In-Progress'].includes(member.status)) {
+                if (['Pending', 'Accepted', 'In-Progress'].includes(member.status)) {
                     member.status = 'Completed';
                     member.endTime = now;
                     member.durationDisplay = member.startTime
@@ -2200,7 +2200,19 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
         appointment.status = 'Discharge-Pending';
         await appointment.save();
 
-        // Calculate 24-hour stay billing preview for Clinic Reception
+        // Free doctor dutyStatus back to 'On Duty' if no other active In-Progress cases remain
+        const otherActiveCase = await Appointment.exists({
+            doctorId,
+            status: 'In-Progress',
+            _id: { $ne: appointment._id }
+        });
+        if (!otherActiveCase) {
+            await Doctor.updateOne(
+                { _id: doctorId, dutyStatus: 'Busy' },
+                { $set: { dutyStatus: 'On Duty' } }
+            );
+        }
+
         const perDayBedPrice = Number(appointment.bedId?.pricePerDay || 500);
         const checkIn = moment(appointment.startDate || appointment.createdAt);
         const exactHours = Number(Math.max(0, moment(now).diff(checkIn) / (1000 * 60 * 60)).toFixed(1));
@@ -2240,6 +2252,7 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 module.exports = {
     getClinicDoctorOpdList,
     getClinicDoctorOpdById,

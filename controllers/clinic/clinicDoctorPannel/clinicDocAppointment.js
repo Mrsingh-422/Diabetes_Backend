@@ -1612,7 +1612,7 @@ const getClinicDoctorLabTests = async (req, res) => {
 };
 
 // ==========================================
-// 8. PRESCRIBE PATIENT (Primary + Bedside Doctor — Syncs Feedback, Medicines & Diagnosis)
+// 8. PRESCRIBE PATIENT (Closes Shifts & Frees Doctor if markCompleted: true)
 // @route   POST /api/clinic/doctor-panel/appointments/:id/prescribe
 // ==========================================
 const prescribeClinicAppointment = async (req, res) => {
@@ -1626,7 +1626,6 @@ const prescribeClinicAppointment = async (req, res) => {
             return res.status(400).json({ success: false, message: "appointmentId is required." });
         }
 
-        // Allow Primary Doctor OR Bedside Doctor (Pending, Accepted, or In-Progress)
         const appointment = await Appointment.findOne({
             $and: [
                 idQuery,
@@ -1760,6 +1759,7 @@ const prescribeClinicAppointment = async (req, res) => {
         });
 
         const now = new Date();
+        const shouldComplete = markCompleted === true || markCompleted === 'true';
 
         if (isPrimaryDoctor) {
             if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
@@ -1774,22 +1774,53 @@ const prescribeClinicAppointment = async (req, res) => {
 
             appointment.prescriptionId = newPrescription._id;
 
-            const shouldComplete = markCompleted === true || markCompleted === 'true';
-            if (shouldComplete && appointment.bookingType === 'Appointment') {
-                appointment.status = 'Completed';
+            if (shouldComplete) {
+                appointment.status = appointment.bookingType === 'Admission' ? 'Discharge-Pending' : 'Completed';
+                appointment.pendingDoctorId = null;
                 appointment.clinicalSummary.dischargedAt = now;
+
+                // Close all open treatmentHistory shifts
+                if (Array.isArray(appointment.treatmentHistory)) {
+                    appointment.treatmentHistory.forEach((shift) => {
+                        if (!shift.endTime) {
+                            shift.endTime = now;
+                            shift.acceptanceStatus = 'Completed';
+                            shift.durationDisplay = formatShiftDuration(
+                                shift.acceptedAt || shift.startTime || shift.timestamp,
+                                now
+                            );
+                        }
+                    });
+                }
+
+                // Close all open bedsideCareTeam entries
+                if (Array.isArray(appointment.bedsideCareTeam)) {
+                    appointment.bedsideCareTeam.forEach((member) => {
+                        if (['Pending', 'Accepted', 'In-Progress'].includes(member.status)) {
+                            member.status = 'Completed';
+                            member.endTime = now;
+                            member.durationDisplay = member.startTime
+                                ? formatShiftDuration(member.startTime, now)
+                                : "Completed";
+                        }
+                    });
+                    appointment.markModified('bedsideCareTeam');
+                }
             } else if (['Pending', 'Clinic-Pending', 'Confirmed'].includes(appointment.status)) {
                 appointment.status = 'In-Progress';
             }
         } else {
-            // Secondary / Bedside Doctor: Record Medicines AND Clinical Feedback inside bedsideCareTeam
             const careEntry = appointment.bedsideCareTeam.find(
                 (m) => m.doctorId && String(m.doctorId) === String(doctorId)
             );
             if (careEntry) {
-                careEntry.status = 'In-Progress';
+                careEntry.status = shouldComplete ? 'Completed' : 'In-Progress';
                 careEntry.respondedAt = careEntry.respondedAt || now;
                 careEntry.startTime = careEntry.startTime || now;
+                if (shouldComplete) {
+                    careEntry.endTime = now;
+                    careEntry.durationDisplay = formatShiftDuration(careEntry.startTime, now);
+                }
 
                 if (!Array.isArray(careEntry.recommendedMedicines)) careEntry.recommendedMedicines = [];
                 parsedMedicines.forEach((pm) => {
@@ -1827,6 +1858,21 @@ const prescribeClinicAppointment = async (req, res) => {
         }
 
         await appointment.save();
+
+        // Free doctor dutyStatus back to 'On Duty' if completed and no other In-Progress cases remain
+        if (isPrimaryDoctor && shouldComplete) {
+            const otherActiveCase = await Appointment.exists({
+                doctorId,
+                status: 'In-Progress',
+                _id: { $ne: appointment._id }
+            });
+            if (!otherActiveCase) {
+                await Doctor.updateOne(
+                    { _id: doctorId, dutyStatus: 'Busy' },
+                    { $set: { dutyStatus: 'On Duty' } }
+                );
+            }
+        }
 
         const targetClinicId = appointment.clinicId || clinicId;
         const [hasClinicPharmacy, hasClinicLab] = await Promise.all([
@@ -2510,9 +2556,9 @@ const referAppointmentToAdmission = async (req, res) => {
     }
 };
 
-
 // ==========================================
-// 13. GET AVAILABLE SECONDARY CLINIC DOCTORS (Excludes Self, Busy, Off Duty, On Leave)
+// 13. GET AVAILABLE SECONDARY CLINIC DOCTORS
+// (Doctors whose earlier bedside phase is 'Completed' or 'Rejected' can be selected again)
 // @route   GET /api/clinic/doctor-panel/appointments/available-doctors
 // ==========================================
 const getAvailableSecondaryClinicDoctors = async (req, res) => {
@@ -2549,7 +2595,7 @@ const getAvailableSecondaryClinicDoctors = async (req, res) => {
             ];
         }
 
-        let alreadyAddedMap = {};
+        let activeCareMap = {};
         if (appointmentId && String(appointmentId).trim() !== '') {
             const apptQuery = buildAppointmentIdQuery(appointmentId);
             const appt = await Appointment.findOne({ ...apptQuery, clinicId })
@@ -2557,7 +2603,9 @@ const getAvailableSecondaryClinicDoctors = async (req, res) => {
                 .lean();
             if (appt?.bedsideCareTeam) {
                 appt.bedsideCareTeam.forEach((m) => {
-                    if (m.doctorId) alreadyAddedMap[String(m.doctorId)] = m.status;
+                    if (m.doctorId) {
+                        activeCareMap[String(m.doctorId)] = m.status;
+                    }
                 });
             }
         }
@@ -2567,11 +2615,17 @@ const getAvailableSecondaryClinicDoctors = async (req, res) => {
             .sort({ averageRating: -1, name: 1 })
             .lean();
 
-        const formattedDoctors = doctors.map((doc) => ({
-            ...doc,
-            isAlreadyAddedOnCase: Boolean(alreadyAddedMap[String(doc._id)]),
-            existingCareTeamStatus: alreadyAddedMap[String(doc._id)] || null
-        }));
+        const formattedDoctors = doctors.map((doc) => {
+            const existingStatus = activeCareMap[String(doc._id)] || null;
+            const isCurrentlyActiveOnCase = Boolean(
+                existingStatus && ['Pending', 'Accepted', 'In-Progress'].includes(existingStatus)
+            );
+            return {
+                ...doc,
+                isAlreadyAddedOnCase: isCurrentlyActiveOnCase,
+                existingCareTeamStatus: existingStatus
+            };
+        });
 
         return res.status(200).json({
             success: true,
@@ -2586,6 +2640,7 @@ const getAvailableSecondaryClinicDoctors = async (req, res) => {
 
 // ==========================================
 // 14. ADD SECONDARY DOCTOR / SEND FOR SECOND OPINION
+// (Allows re-adding a doctor if their previous entry was 'Completed' or 'Rejected')
 // @route   POST /api/clinic/doctor-panel/appointments/:id/add-secondary-doctor
 // ==========================================
 const addSecondaryDoctorOrOpinion = async (req, res) => {
@@ -2666,10 +2721,10 @@ const addSecondaryDoctorOrOpinion = async (req, res) => {
         const existingEntry = appointment.bedsideCareTeam.find(
             (m) => m.doctorId && String(m.doctorId) === String(targetDocId)
         );
-        if (existingEntry && existingEntry.status !== 'Rejected') {
+        if (existingEntry && ['Pending', 'Accepted', 'In-Progress'].includes(existingEntry.status)) {
             return res.status(400).json({
                 success: false,
-                message: `${targetDoctor.name} is already added to this appointment (Status: ${existingEntry.status}).`
+                message: `${targetDoctor.name} is already active on this appointment (Status: ${existingEntry.status}).`
             });
         }
 
@@ -2688,11 +2743,27 @@ const addSecondaryDoctorOrOpinion = async (req, res) => {
             requestReason: finalReason,
             patientConditionAtRequest: String(patientCondition || "Stable").trim(),
             priority: cleanPriority,
-            requestedAt: new Date()
+            rejectionReason: "",
+            startTime: null,
+            endTime: null,
+            durationDisplay: "",
+            requestedAt: new Date(),
+            respondedAt: null
         };
 
-        if (existingEntry && existingEntry.status === 'Rejected') {
-            Object.assign(existingEntry, newCareEntry, { rejectionReason: "" });
+        if (existingEntry && ['Rejected', 'Completed'].includes(existingEntry.status)) {
+            // Preserve previous feedback/medicines history while reopening for new bedside round
+            existingEntry.roleType = newCareEntry.roleType;
+            existingEntry.status = 'Pending';
+            existingEntry.requestReason = newCareEntry.requestReason;
+            existingEntry.patientConditionAtRequest = newCareEntry.patientConditionAtRequest;
+            existingEntry.priority = newCareEntry.priority;
+            existingEntry.rejectionReason = "";
+            existingEntry.startTime = null;
+            existingEntry.endTime = null;
+            existingEntry.durationDisplay = "";
+            existingEntry.requestedAt = new Date();
+            existingEntry.respondedAt = null;
         } else {
             appointment.bedsideCareTeam.push(newCareEntry);
         }
@@ -2726,6 +2797,7 @@ const addSecondaryDoctorOrOpinion = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // ==========================================
 // 15. BEDSIDE / SECONDARY DOCTOR RESPONDS TO REQUEST (Accept / Reject)
@@ -2972,7 +3044,8 @@ const submitSecondaryDoctorOpinion = async (req, res) => {
 
 
 // ==========================================
-// 17. COMPLETE CLINIC CONSULTATION (Alerts Next Waiting OPD Token)
+// 17. COMPLETE CLINIC CONSULTATION (Closes Shifts/Bedside, Clears Handover & Frees Doctor)
+// @route   PATCH /api/clinic/doctor-panel/appointments/:id/complete-consultation
 // ==========================================
 const completeClinicConsultation = async (req, res) => {
     try {
@@ -3008,6 +3081,8 @@ const completeClinicConsultation = async (req, res) => {
 
         const now = new Date();
         appointment.status = 'Completed';
+        appointment.pendingDoctorId = null;
+
         if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
         appointment.clinicalSummary.dischargedAt = now;
 
@@ -3018,19 +3093,48 @@ const completeClinicConsultation = async (req, res) => {
             appointment.clinicalSummary.dischargeNote = String(advice).trim();
         }
 
+        // Close ALL open treatmentHistory shifts so doctor is completely free from this case
         if (Array.isArray(appointment.treatmentHistory) && appointment.treatmentHistory.length > 0) {
-            const lastShift = appointment.treatmentHistory[appointment.treatmentHistory.length - 1];
-            if (lastShift && !lastShift.endTime) {
-                lastShift.endTime = now;
-                lastShift.acceptanceStatus = 'Completed';
-                lastShift.durationDisplay = formatShiftDuration(
-                    lastShift.acceptedAt || lastShift.startTime || lastShift.timestamp,
-                    now
-                );
-            }
+            appointment.treatmentHistory.forEach((shift) => {
+                if (shift && !shift.endTime) {
+                    shift.endTime = now;
+                    shift.acceptanceStatus = 'Completed';
+                    shift.durationDisplay = formatShiftDuration(
+                        shift.acceptedAt || shift.startTime || shift.timestamp,
+                        now
+                    );
+                }
+            });
+        }
+
+        // Close ALL open bedsideCareTeam entries
+        if (Array.isArray(appointment.bedsideCareTeam) && appointment.bedsideCareTeam.length > 0) {
+            appointment.bedsideCareTeam.forEach((member) => {
+                if (['Pending', 'Accepted', 'In-Progress'].includes(member.status)) {
+                    member.status = 'Completed';
+                    member.endTime = now;
+                    member.durationDisplay = member.startTime
+                        ? formatShiftDuration(member.startTime, now)
+                        : "Completed";
+                }
+            });
+            appointment.markModified('bedsideCareTeam');
         }
 
         await appointment.save();
+
+        // Free doctor dutyStatus back to 'On Duty' if they have no other active In-Progress cases
+        const otherActiveCase = await Appointment.exists({
+            doctorId,
+            status: 'In-Progress',
+            _id: { $ne: appointment._id }
+        });
+        if (!otherActiveCase) {
+            await Doctor.updateOne(
+                { _id: doctorId, dutyStatus: 'Busy' },
+                { $set: { dutyStatus: 'On Duty' } }
+            );
+        }
 
         if (appointment.userId) {
             sendPushNotification(
@@ -3046,7 +3150,6 @@ const completeClinicConsultation = async (req, res) => {
             ).catch(() => {});
         }
 
-        // Alert Next Waiting OPD Token
         let nextWaitingToken = null;
         if (appointment.bookingType === 'Appointment' && appointment.tokenNumber) {
             const dayStart = moment(appointment.appointmentDate || now).startOf('day').toDate();
@@ -3057,8 +3160,8 @@ const completeClinicConsultation = async (req, res) => {
                 ...(clinicId ? { clinicId } : {}),
                 bookingType: 'Appointment',
                 status: { $in: ['Confirmed', 'Pending', 'Clinic-Pending'] },
-                tokenNumber: { $gt: appointment.tokenNumber },
                 isTokenSkipped: { $ne: true },
+                tokenNumber: { $gt: appointment.tokenNumber },
                 appointmentDate: { $gte: dayStart, $lte: dayEnd }
             })
                 .sort({ tokenNumber: 1 })
@@ -3095,6 +3198,7 @@ const completeClinicConsultation = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // ==========================================
 // 18. OPD DOCTOR REFERS PATIENT TO ANOTHER CLINIC DOCTOR (Creates ReferredToAnotherDoctor for Clinic Reception)

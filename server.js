@@ -308,6 +308,8 @@ app.use('/api/clinic/lab',  require('./routes/clinic/clinicLabRoute')); // Clini
 app.use('/api/clinic/ambulance-slots', require('./routes/clinic/clinicAmbulanceSlotsRoute'));
 app.use('/api/clinic/coupons', require('./routes/clinic/clinicCouponRoute'));
 
+app.use('/api/clinic/lab-panel', require('./routes/clinic/clinicLabPanel/clinicLabAppointmentRoute'));
+
 ////////////////// Clinic Doctor Panel Routes /////////////////////
 app.use('/api/clinic/doctor-panel', require('./routes/clinic/clinicDoctorPannel/clinicDocAppointmentRoute'));
 app.use('/api/clinic/doctor-panel', require('./routes/clinic/clinicDoctorPannel/clinicDocProfileRoute'));

@@ -251,12 +251,64 @@ const getPharmacyBasicDetails = async (req, res) => {
         });
     }
 };
+
+// ==========================================
+// 🏥 CHECK PHARMACY ACCOUNT TYPE (Standalone vs Clinic-Pharmacy)
+// @desc    Check whether logged-in vendor is Standalone Pharmacy or Clinic-attached Pharmacy
+// @route   GET /provider/pharmacy/profile/account-type
+// @access  Private (Pharmacy / clinic-pharmacy)
+// ==========================================
+const getPharmacyAccountType = async (req, res) => {
+    try {
+        const pharmacyId = req.user?.id || req.user?._id;
+
+        const pharmacy = await Pharmacy.findById(pharmacyId)
+            .select('name email phone role isClinic clinicId profileStatus isActive')
+            .populate('clinicId', 'name clinicName address city state image phoneNumber')
+            .lean();
+
+        if (!pharmacy) {
+            return res.status(404).json({
+                success: false,
+                message: "Pharmacy account not found."
+            });
+        }
+
+        const isClinicPharmacy =
+            pharmacy.role === 'clinic-pharmacy' ||
+            Boolean(pharmacy.isClinic) ||
+            Boolean(pharmacy.clinicId);
+
+        res.status(200).json({
+            success: true,
+            data: {
+                pharmacyId: pharmacy._id,
+                pharmacyName: pharmacy.name,
+                role: pharmacy.role,                          // "Pharmacy" or "clinic-pharmacy"
+                isClinic: Boolean(pharmacy.isClinic),         // true or false
+                isClinicPharmacy,                             // boolean flag for direct frontend check
+                accountType: isClinicPharmacy ? "Clinic-Pharmacy" : "Standalone-Pharmacy",
+                clinicDetails: isClinicPharmacy && pharmacy.clinicId ? pharmacy.clinicId : null,
+                // Dashboard tab visibility config for frontend UI
+                dashboardConfig: {
+                    showDriversTab: !isClinicPharmacy,          // Clinic-pharmacies use clinic logistics
+                    showDeliveryChargesTab: !isClinicPharmacy,  // Clinic-pharmacies inherit clinic charges
+                    showDoctorReferralsTab: isClinicPharmacy,   // Extra tab in dashboard for Clinic-Pharmacy
+                    isAttachedToClinic: isClinicPharmacy
+                }
+            }
+        });
+    } catch (error) {
+        console.error("getPharmacyAccountType Error:", error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = { 
     getPharmacyProfile, 
     updatePharmacyProfile, 
     changePharmacyPassword,
     getPharmacyBasicDetails,
-
     getMyMedicines,
-    getLatestPharmacyProfileRequest
+    getLatestPharmacyProfileRequest,
+    getPharmacyAccountType
 };
