@@ -534,6 +534,7 @@ const getClinicDoctorAppointments = async (req, res) => {
 };
 // ==========================================
 // 2. GET SINGLE CLINIC DOCTOR APPOINTMENT FULL DETAILS BY ID
+// (Includes Primary + Secondary/Bedside Treatments, Prescriptions & Referred History)
 // @route   GET /api/clinic/doctor-panel/appointments/:id
 // ==========================================
 const getClinicDoctorAppointmentById = async (req, res) => {
@@ -550,7 +551,6 @@ const getClinicDoctorAppointmentById = async (req, res) => {
             });
         }
 
-        // Fixed: Using $and so idQuery.$or is never overwritten by ownership $or
         const accessQuery = {
             $and: [
                 idQuery,
@@ -576,7 +576,7 @@ const getClinicDoctorAppointmentById = async (req, res) => {
             )
             .populate(
                 'doctorId',
-                'name email phone speciality qualification qualifications experienceYears gender profileImage signatureImage dutyStatus fees consultationStatus'
+                'name email phone speciality qualification qualifications experienceYears gender profileImage signatureImage cabinNumber department dutyStatus fees consultationStatus'
             )
             .populate(
                 'pendingDoctorId',
@@ -585,6 +585,9 @@ const getClinicDoctorAppointmentById = async (req, res) => {
             .populate('wardId', 'name type totalBeds availableBeds pricePerDay')
             .populate('bedId', 'bedNumber status pricePerDay')
             .populate('ambulanceId', 'name vehicleNumber vehicleType phone driverName pricing supportStaff')
+            .populate('referredByDoctorId', 'name email phone speciality qualification cabinNumber profileImage')
+            .populate('referredFromAppointmentId', 'bookingId appointmentDate appointmentTime clinicalSummary')
+            .populate('referralRecordId', 'referralCode reason clinicalNotes priority bookedAt bookedAppointmentId')
             .populate('couponDetails.couponId', 'couponName discountPercentage maxDiscount')
             .populate('prescriptionId')
             .populate('clinicPharmacyReferral.pharmacyId', 'name phone address city')
@@ -609,6 +612,14 @@ const getClinicDoctorAppointmentById = async (req, res) => {
             .sort({ createdAt: -1 })
             .lean();
 
+        const primaryDocIdStr = appointment.doctorId?._id ? String(appointment.doctorId._id) : null;
+        const primaryDoctorPrescriptions = prescriptions.filter(
+            (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) === primaryDocIdStr
+        );
+        const bedsideDoctorPrescriptions = prescriptions.filter(
+            (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) !== primaryDocIdStr
+        );
+
         const latestPrescription = prescriptions.length > 0 ? prescriptions[0] : null;
         const resolvedPatient = resolvePatientProfile(appointment);
         const enrichedTreatmentHistory = enrichTreatmentHistory(
@@ -616,6 +627,37 @@ const getClinicDoctorAppointmentById = async (req, res) => {
             appointment.status
         );
 
+        // Build detailed Secondary / Bedside Doctor Treatments array
+        const secondaryDoctorTreatments = (appointment.bedsideCareTeam || []).map((member) => {
+            const mDocId = member.doctorId?._id ? String(member.doctorId._id) : String(member.doctorId || '');
+            const memberPrescriptions = prescriptions.filter(
+                (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) === mDocId
+            );
+            const latestFb = Array.isArray(member.specialistFeedback) && member.specialistFeedback.length > 0
+                ? member.specialistFeedback[member.specialistFeedback.length - 1]
+                : null;
+
+            return {
+                doctor: member.doctorId || null,
+                roleType: member.roleType || 'Secondary-Doctor',
+                status: member.status,
+                priority: member.priority,
+                requestReason: member.requestReason,
+                patientConditionAtRequest: member.patientConditionAtRequest,
+                rejectionReason: member.rejectionReason || "",
+                startTime: member.startTime || null,
+                endTime: member.endTime || null,
+                durationDisplay: member.durationDisplay || "",
+                latestVitals: latestFb?.vitals || null,
+                specialistFeedback: member.specialistFeedback || [],
+                recommendedMedicines: member.recommendedMedicines || [],
+                prescriptions: memberPrescriptions,
+                requestedAt: member.requestedAt,
+                respondedAt: member.respondedAt
+            };
+        });
+
+        // Build Treatment Team Timeline (Primary + Secondary Doctors with their full treatment)
         const treatmentTeamTimeline = [];
         if (appointment.doctorId) {
             const primaryShift = enrichedTreatmentHistory.find(
@@ -632,29 +674,67 @@ const getClinicDoctorAppointmentById = async (req, res) => {
                 role: "Primary Attending Doctor",
                 joinedAt: primaryShift ? primaryShift.startTime : (appointment.startDate || appointment.createdAt),
                 endedAt: primaryShift?.endTime || null,
-                duration: primaryShift?.durationDisplay || ""
+                duration: primaryShift?.durationDisplay || "",
+                prescriptions: primaryDoctorPrescriptions
             });
         }
 
-        if (Array.isArray(appointment.bedsideCareTeam) && appointment.bedsideCareTeam.length > 0) {
-            appointment.bedsideCareTeam.forEach((member) => {
-                if (member.doctorId) {
-                    treatmentTeamTimeline.push({
-                        doctorId: member.doctorId._id,
-                        name: member.doctorId.name,
-                        speciality: member.doctorId.speciality,
-                        qualification: member.doctorId.qualification || "MBBS",
-                        profileImage: member.doctorId.profileImage || null,
-                        role: member.roleType || "Secondary-Doctor",
-                        status: member.status,
-                        priority: member.priority,
-                        requestReason: member.requestReason,
-                        requestedAt: member.requestedAt,
-                        respondedAt: member.respondedAt
-                    });
-                }
+        secondaryDoctorTreatments.forEach((sec) => {
+            if (sec.doctor) {
+                treatmentTeamTimeline.push({
+                    doctorId: sec.doctor._id,
+                    name: sec.doctor.name,
+                    speciality: sec.doctor.speciality,
+                    qualification: sec.doctor.qualification || "MBBS",
+                    profileImage: sec.doctor.profileImage || null,
+                    role: sec.roleType,
+                    status: sec.status,
+                    priority: sec.priority,
+                    requestReason: sec.requestReason,
+                    requestedAt: sec.requestedAt,
+                    respondedAt: sec.respondedAt,
+                    specialistFeedback: sec.specialistFeedback,
+                    recommendedMedicines: sec.recommendedMedicines,
+                    prescriptions: sec.prescriptions
+                });
+            }
+        });
+
+        // Build combined medicines list attributing exact doctor name (Primary + Bedside)
+        const allMedicinesHistory = [];
+        prescriptions.forEach((rx) => {
+            const docName = rx.doctorId?.name || appointment.doctorId?.name || "Doctor";
+            const isSec = rx.doctorId && String(rx.doctorId._id || rx.doctorId) !== primaryDocIdStr;
+            (rx.medicines || []).forEach((m) => {
+                allMedicinesHistory.push({
+                    ...m,
+                    prescribedByDoctor: docName,
+                    doctorRole: isSec ? 'Secondary-Doctor' : 'Primary-Doctor',
+                    sourceBookingId: appointment.bookingId,
+                    source: isSec ? 'Secondary-Doctor-Prescription' : 'Primary-Doctor-Prescription'
+                });
             });
-        }
+        });
+        secondaryDoctorTreatments.forEach((sec) => {
+            const docName = sec.doctor?.name || "Secondary Doctor";
+            (sec.recommendedMedicines || []).forEach((rm) => {
+                allMedicinesHistory.push({
+                    ...rm,
+                    prescribedByDoctor: docName,
+                    doctorRole: sec.roleType,
+                    sourceBookingId: appointment.bookingId,
+                    source: 'Secondary-Doctor-Bedside'
+                });
+            });
+        });
+        (appointment.clinicPharmacyReferral?.medicines || []).forEach((pm) => {
+            allMedicinesHistory.push({
+                ...pm,
+                prescribedByDoctor: pm.prescribedByName || appointment.doctorId?.name || "Doctor",
+                sourceBookingId: appointment.bookingId,
+                source: 'Clinic-Pharmacy-Referral'
+            });
+        });
 
         const clinicalFiles = {
             prescriptionPdf: latestPrescription?.pdfUrl || null,
@@ -726,9 +806,18 @@ const getClinicDoctorAppointmentById = async (req, res) => {
                 categoryTag: appointment.bookingType === 'Admission'
                     ? 'IPD'
                     : (appointment.bookingType === 'Emergency' ? 'EMERGENCY' : 'OPD'),
+                isReferredCase: Boolean(appointment.isReferredCase || appointment.referralRecordId),
                 resolvedPatient,
                 treatmentHistory: enrichedTreatmentHistory,
                 treatmentTeamTimeline,
+                secondaryDoctorTreatments,
+                primaryDoctorPrescriptions,
+                bedsideDoctorPrescriptions,
+                combinedClinicalView: {
+                    allMedicinesHistory,
+                    allLabTestsHistory: appointment.clinicLabReferral?.tests || [],
+                    allPrescriptionsHistory: prescriptions
+                },
                 stayCalculation,
                 billingSummary,
                 clinicalFiles,
@@ -753,6 +842,7 @@ const getClinicDoctorAppointmentById = async (req, res) => {
         });
     }
 };
+
 
 // ==========================================
 // 3. ACCEPT OR REJECT (WITH REASON) ASSIGNED APPOINTMENT
@@ -1522,7 +1612,7 @@ const getClinicDoctorLabTests = async (req, res) => {
 };
 
 // ==========================================
-// 8. PRESCRIBE PATIENT (Allows Primary Doctor AND Accepted/In-Progress Bedside Doctor)
+// 8. PRESCRIBE PATIENT (Primary + Bedside Doctor — Syncs Feedback, Medicines & Diagnosis)
 // @route   POST /api/clinic/doctor-panel/appointments/:id/prescribe
 // ==========================================
 const prescribeClinicAppointment = async (req, res) => {
@@ -1536,7 +1626,7 @@ const prescribeClinicAppointment = async (req, res) => {
             return res.status(400).json({ success: false, message: "appointmentId is required." });
         }
 
-        // Allow Primary Doctor OR Accepted/In-Progress Bedside Doctor
+        // Allow Primary Doctor OR Bedside Doctor (Pending, Accepted, or In-Progress)
         const appointment = await Appointment.findOne({
             $and: [
                 idQuery,
@@ -1548,7 +1638,7 @@ const prescribeClinicAppointment = async (req, res) => {
                             bedsideCareTeam: {
                                 $elemMatch: {
                                     doctorId: new mongoose.Types.ObjectId(doctorId),
-                                    status: { $in: ['Accepted', 'In-Progress'] }
+                                    status: { $in: ['Pending', 'Accepted', 'In-Progress'] }
                                 }
                             }
                         }
@@ -1669,6 +1759,8 @@ const prescribeClinicAppointment = async (req, res) => {
             additionalNotes: additionalNotes || ""
         });
 
+        const now = new Date();
+
         if (isPrimaryDoctor) {
             if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
             if (chiefComplaints) appointment.clinicalSummary.chiefComplaint = chiefComplaints;
@@ -1685,18 +1777,20 @@ const prescribeClinicAppointment = async (req, res) => {
             const shouldComplete = markCompleted === true || markCompleted === 'true';
             if (shouldComplete && appointment.bookingType === 'Appointment') {
                 appointment.status = 'Completed';
-                appointment.clinicalSummary.dischargedAt = new Date();
+                appointment.clinicalSummary.dischargedAt = now;
             } else if (['Pending', 'Clinic-Pending', 'Confirmed'].includes(appointment.status)) {
                 appointment.status = 'In-Progress';
             }
         } else {
-            // Bedside doctor prescribed -> mark bedside shift In-Progress & log medicines
+            // Secondary / Bedside Doctor: Record Medicines AND Clinical Feedback inside bedsideCareTeam
             const careEntry = appointment.bedsideCareTeam.find(
                 (m) => m.doctorId && String(m.doctorId) === String(doctorId)
             );
             if (careEntry) {
                 careEntry.status = 'In-Progress';
-                careEntry.startTime = careEntry.startTime || new Date();
+                careEntry.respondedAt = careEntry.respondedAt || now;
+                careEntry.startTime = careEntry.startTime || now;
+
                 if (!Array.isArray(careEntry.recommendedMedicines)) careEntry.recommendedMedicines = [];
                 parsedMedicines.forEach((pm) => {
                     careEntry.recommendedMedicines.push({
@@ -1704,14 +1798,41 @@ const prescribeClinicAppointment = async (req, res) => {
                         doseInterval: pm.doseInterval,
                         duration: pm.duration,
                         instructions: pm.instructions,
-                        addedAt: new Date()
+                        addedAt: now
                     });
                 });
+
+                const summaryParts = [];
+                if (parsedDiagnosis.length > 0) summaryParts.push(`Diagnosis: ${parsedDiagnosis.join(', ')}`);
+                if (resolvedSuggestions) summaryParts.push(`Suggestions: ${resolvedSuggestions}`);
+                if (resolvedAdvice) summaryParts.push(`Advice: ${resolvedAdvice}`);
+                if (parsedMedicines.length > 0) summaryParts.push(`Prescribed ${parsedMedicines.length} medicine(s)`);
+
+                if (!Array.isArray(careEntry.specialistFeedback)) careEntry.specialistFeedback = [];
+                careEntry.specialistFeedback.push({
+                    observation: summaryParts.join(' | ') || "Secondary doctor prescription added",
+                    patientCondition: "Under Care",
+                    priorityRating: careEntry.priority || "Routine",
+                    vitals: parsedVitals ? {
+                        bp: parsedVitals.bp,
+                        pulse: parsedVitals.pulse,
+                        temp: parsedVitals.temp,
+                        spo2: parsedVitals.spo2
+                    } : { bp: "", pulse: "", temp: "", spo2: "" },
+                    submittedAt: now
+                });
+
                 appointment.markModified('bedsideCareTeam');
             }
         }
 
         await appointment.save();
+
+        const targetClinicId = appointment.clinicId || clinicId;
+        const [hasClinicPharmacy, hasClinicLab] = await Promise.all([
+            targetClinicId ? Pharmacy.exists({ clinicId: targetClinicId, isClinic: true, isActive: true }) : Promise.resolve(false),
+            targetClinicId ? Lab.exists({ clinicId: targetClinicId, isClinic: true, isActive: true }) : Promise.resolve(false)
+        ]);
 
         if (appointment.userId?._id) {
             sendPushNotification(
@@ -1730,6 +1851,10 @@ const prescribeClinicAppointment = async (req, res) => {
         return res.status(201).json({
             success: true,
             prescribedByRole: isPrimaryDoctor ? 'Primary-Doctor' : 'Bedside-Doctor',
+            clinicFacilities: {
+                hasClinicPharmacy: Boolean(hasClinicPharmacy),
+                hasClinicLab: Boolean(hasClinicLab)
+            },
             message: `Prescription saved for appointment #${appointment.bookingId}.`,
             prescriptionId: newPrescription._id,
             data: {
@@ -1744,20 +1869,52 @@ const prescribeClinicAppointment = async (req, res) => {
 };
 
 // ==========================================
-// 9. SEND PRESCRIBED MEDICINES TO CLINIC PHARMACY (Direct Read-Only Display — No Accept/Reject)
+// 9. SEND MEDICINES TO CLINIC PHARMACY (Appends Instead of Overwriting Primary Doctor's Medicines)
 // @route   POST /api/clinic/doctor-panel/appointments/:id/send-to-pharmacy
 // ==========================================
 const sendAppointmentToClinicPharmacy = async (req, res) => {
     try {
         const doctorId = req.user.id;
         const clinicId = req.user.clinicId || null;
-        const idQuery = buildAppointmentIdQuery(req.params.id || req.body?.appointmentId);
+        const rawTargetId = req.params.id || req.body?.appointmentId || req.body?.bookingId;
 
-        if (!idQuery) {
-            return res.status(400).json({ success: false, message: "Appointment ID is required." });
+        if (!rawTargetId || ['undefined', 'null', ''].includes(String(rawTargetId).trim().toLowerCase())) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid Appointment ID is required."
+            });
         }
 
-        const { medicines, notes = "", prescriptionId, pharmacyId } = req.body || {};
+        const idQuery = buildAppointmentIdQuery(rawTargetId);
+
+        const appointment = await Appointment.findOne({
+            $and: [
+                idQuery,
+                ...(clinicId ? [{ clinicId }] : []),
+                {
+                    $or: [
+                        { doctorId },
+                        {
+                            bedsideCareTeam: {
+                                $elemMatch: {
+                                    doctorId: new mongoose.Types.ObjectId(doctorId),
+                                    status: { $in: ['Pending', 'Accepted', 'In-Progress'] }
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: "Appointment not found or not assigned to you."
+            });
+        }
+
+        const { medicines, notes = "", prescriptionId, pharmacyId, replace = false } = req.body || {};
 
         let rawMedicines = medicines;
         if (typeof medicines === 'string') {
@@ -1765,22 +1922,11 @@ const sendAppointmentToClinicPharmacy = async (req, res) => {
         }
 
         if (!Array.isArray(rawMedicines) || rawMedicines.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "At least one medicine is required to send to Clinic Pharmacy."
-            });
-        }
-
-        const appointment = await Appointment.findOne({
-            ...idQuery,
-            doctorId,
-            ...(clinicId ? { clinicId } : {})
-        });
-
-        if (!appointment) {
-            return res.status(404).json({
-                success: false,
-                message: "Appointment not found or not assigned to you."
+            return res.status(200).json({
+                success: true,
+                skipped: true,
+                message: "No medicines selected for pharmacy referral. Skipped.",
+                data: appointment.clinicPharmacyReferral || null
             });
         }
 
@@ -1832,23 +1978,35 @@ const sendAppointmentToClinicPharmacy = async (req, res) => {
                 administrationTiming: structured.administrationTiming,
                 instructions: structured.instructions,
                 timeSchedule: structured.timeSchedule,
-                unitPrice: Number(item.unitPrice || invDoc?.vendor_price || invDoc?.mrp || medDoc?.best_price || medDoc?.mrp || 0)
+                unitPrice: Number(item.unitPrice || invDoc?.vendor_price || invDoc?.mrp || medDoc?.best_price || medDoc?.mrp || 0),
+                prescribedBy: doctorId,
+                prescribedByName: req.user.name || "Doctor"
             });
         }
 
         if (formattedMedicines.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "Valid medicine entries with names are required."
+            return res.status(200).json({
+                success: true,
+                skipped: true,
+                message: "No valid medicine items found; pharmacy referral skipped.",
+                data: appointment.clinicPharmacyReferral || null
             });
         }
 
         const now = new Date();
+        const existingMeds = (replace !== true && Array.isArray(appointment.clinicPharmacyReferral?.medicines))
+            ? appointment.clinicPharmacyReferral.medicines
+            : [];
+        const mergedNotes = [
+            appointment.clinicPharmacyReferral?.notes,
+            notes ? `[${req.user.name}]: ${String(notes).trim()}` : ''
+        ].filter(Boolean).join(' | ');
+
         appointment.clinicPharmacyReferral = {
-            pharmacyId: clinicPharmacy?._id || null,
-            prescriptionId: prescriptionId || appointment.prescriptionId || null,
-            medicines: formattedMedicines,
-            notes: String(notes || "").trim(),
+            pharmacyId: clinicPharmacy?._id || appointment.clinicPharmacyReferral?.pharmacyId || null,
+            prescriptionId: prescriptionId || appointment.prescriptionId || appointment.clinicPharmacyReferral?.prescriptionId || null,
+            medicines: [...existingMeds, ...formattedMedicines],
+            notes: mergedNotes,
             status: 'Sent',
             sentAt: now,
             sentBy: doctorId
@@ -1869,25 +2027,16 @@ const sendAppointmentToClinicPharmacy = async (req, res) => {
                         type: "CLINIC_DOCTOR_PHARMACY_REFERRAL"
                     }
                 )
-                : Promise.resolve(),
-            appointment.userId
-                ? sendPushNotification(
-                    appointment.userId,
-                    'user',
-                    "Collect Medicines from Clinic Pharmacy",
-                    `${req.user.name} has sent your prescribed medicines (${formattedMedicines.length}) to ${clinicPharmacy?.name || 'Clinic Pharmacy'}.`,
-                    {
-                        appointmentId: String(appointment._id),
-                        bookingId: String(appointment.bookingId || ""),
-                        type: "USER_PHARMACY_REFERRAL"
-                    }
-                )
                 : Promise.resolve()
         ]).catch(() => {});
 
         return res.status(200).json({
             success: true,
-            message: `Prescribed medicines sent to ${clinicPharmacy?.name || 'Clinic Pharmacy'} successfully.`,
+            skipped: false,
+            hasClinicPharmacy: Boolean(clinicPharmacy),
+            message: clinicPharmacy
+                ? `Prescribed medicines sent to ${clinicPharmacy.name} successfully.`
+                : "Prescribed medicines saved on appointment (no internal clinic pharmacy configured).",
             data: appointment.clinicPharmacyReferral
         });
     } catch (error) {
@@ -1897,20 +2046,52 @@ const sendAppointmentToClinicPharmacy = async (req, res) => {
 };
 
 // ==========================================
-// 10. SEND PRESCRIBED TESTS TO CLINIC LAB (Direct Read-Only Display — No Accept/Reject)
+// 10. SEND LAB TESTS TO CLINIC LAB (Appends Instead of Overwriting Primary Doctor's Tests)
 // @route   POST /api/clinic/doctor-panel/appointments/:id/send-to-lab
 // ==========================================
 const sendAppointmentToClinicLab = async (req, res) => {
     try {
         const doctorId = req.user.id;
         const clinicId = req.user.clinicId || null;
-        const idQuery = buildAppointmentIdQuery(req.params.id || req.body?.appointmentId);
+        const rawTargetId = req.params.id || req.body?.appointmentId || req.body?.bookingId;
 
-        if (!idQuery) {
-            return res.status(400).json({ success: false, message: "Appointment ID is required." });
+        if (!rawTargetId || ['undefined', 'null', ''].includes(String(rawTargetId).trim().toLowerCase())) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid Appointment ID is required."
+            });
         }
 
-        const { tests, notes = "", priority = 'Routine', labId } = req.body || {};
+        const idQuery = buildAppointmentIdQuery(rawTargetId);
+
+        const appointment = await Appointment.findOne({
+            $and: [
+                idQuery,
+                ...(clinicId ? [{ clinicId }] : []),
+                {
+                    $or: [
+                        { doctorId },
+                        {
+                            bedsideCareTeam: {
+                                $elemMatch: {
+                                    doctorId: new mongoose.Types.ObjectId(doctorId),
+                                    status: { $in: ['Pending', 'Accepted', 'In-Progress'] }
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: "Appointment not found or not assigned to you."
+            });
+        }
+
+        const { tests, notes = "", priority = 'Routine', labId, replace = false } = req.body || {};
 
         let rawTests = tests;
         if (typeof tests === 'string') {
@@ -1918,22 +2099,11 @@ const sendAppointmentToClinicLab = async (req, res) => {
         }
 
         if (!Array.isArray(rawTests) || rawTests.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "At least one test or package is required to send to Clinic Lab."
-            });
-        }
-
-        const appointment = await Appointment.findOne({
-            ...idQuery,
-            doctorId,
-            ...(clinicId ? { clinicId } : {})
-        });
-
-        if (!appointment) {
-            return res.status(404).json({
-                success: false,
-                message: "Appointment not found or not assigned to you."
+            return res.status(200).json({
+                success: true,
+                skipped: true,
+                message: "No lab tests selected for lab referral. Skipped.",
+                data: appointment.clinicLabReferral || null
             });
         }
 
@@ -1961,7 +2131,9 @@ const sendAppointmentToClinicLab = async (req, res) => {
                     itemType: 'LabPackage',
                     name: String(item.name || pkg?.packageName || masterPkg?.packageName || "Lab Package").trim(),
                     price: Number(item.price || pkg?.offerPrice || pkg?.mrp || masterPkg?.standardMRP || 0),
-                    instructions: String(item.instructions || "").trim()
+                    instructions: String(item.instructions || "").trim(),
+                    prescribedBy: doctorId,
+                    prescribedByName: req.user.name || "Doctor"
                 });
             } else if (item.testId && mongoose.Types.ObjectId.isValid(item.testId)) {
                 const testDoc = await LabTest.findById(item.testId).select('testName discountPrice amount').lean();
@@ -1975,7 +2147,9 @@ const sendAppointmentToClinicLab = async (req, res) => {
                     itemType: 'LabTest',
                     name: String(item.name || testDoc?.testName || masterTest?.testName || "Lab Test").trim(),
                     price: Number(item.price || testDoc?.discountPrice || testDoc?.amount || masterTest?.standardMRP || 0),
-                    instructions: String(item.instructions || "").trim()
+                    instructions: String(item.instructions || "").trim(),
+                    prescribedBy: doctorId,
+                    prescribedByName: req.user.name || "Doctor"
                 });
             } else if (item.name && String(item.name).trim() !== "") {
                 formattedTests.push({
@@ -1984,26 +2158,38 @@ const sendAppointmentToClinicLab = async (req, res) => {
                     itemType: 'Manual',
                     name: String(item.name).trim(),
                     price: Number(item.price || 0),
-                    instructions: String(item.instructions || "").trim()
+                    instructions: String(item.instructions || "").trim(),
+                    prescribedBy: doctorId,
+                    prescribedByName: req.user.name || "Doctor"
                 });
             }
         }
 
         if (formattedTests.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: "Valid lab test or package entries are required."
+            return res.status(200).json({
+                success: true,
+                skipped: true,
+                message: "No valid lab tests found; lab referral skipped.",
+                data: appointment.clinicLabReferral || null
             });
         }
 
         const allowedPriorities = ['Routine', 'Urgent', 'Emergency'];
         const cleanPriority = allowedPriorities.includes(priority) ? priority : 'Routine';
         const now = new Date();
+        const existingTests = (replace !== true && Array.isArray(appointment.clinicLabReferral?.tests))
+            ? appointment.clinicLabReferral.tests
+            : [];
+        const allMergedTests = [...existingTests, ...formattedTests];
+        const mergedNotes = [
+            appointment.clinicLabReferral?.notes,
+            notes ? `[${req.user.name}]: ${String(notes).trim()}` : ''
+        ].filter(Boolean).join(' | ');
 
         appointment.clinicLabReferral = {
-            labId: clinicLab?._id || null,
-            tests: formattedTests,
-            notes: String(notes || "").trim(),
+            labId: clinicLab?._id || appointment.clinicLabReferral?.labId || null,
+            tests: allMergedTests,
+            notes: mergedNotes,
             priority: cleanPriority,
             status: 'Sent',
             sentAt: now,
@@ -2011,7 +2197,7 @@ const sendAppointmentToClinicLab = async (req, res) => {
         };
 
         if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
-        appointment.clinicalSummary.investigation = formattedTests.map((t) => t.name).join(', ');
+        appointment.clinicalSummary.investigation = allMergedTests.map((t) => t.name).join(', ');
 
         await appointment.save();
 
@@ -2028,25 +2214,16 @@ const sendAppointmentToClinicLab = async (req, res) => {
                         type: "CLINIC_DOCTOR_LAB_REFERRAL"
                     }
                 )
-                : Promise.resolve(),
-            appointment.userId
-                ? sendPushNotification(
-                    appointment.userId,
-                    'user',
-                    "Lab Tests Advised",
-                    `${req.user.name} has advised ${formattedTests.length} lab test(s) at ${clinicLab?.name || 'Clinic Lab'}.`,
-                    {
-                        appointmentId: String(appointment._id),
-                        bookingId: String(appointment.bookingId || ""),
-                        type: "USER_LAB_REFERRAL"
-                    }
-                )
                 : Promise.resolve()
         ]).catch(() => {});
 
         return res.status(200).json({
             success: true,
-            message: `Lab tests sent to ${clinicLab?.name || 'Clinic Lab'} successfully.`,
+            skipped: false,
+            hasClinicLab: Boolean(clinicLab),
+            message: clinicLab
+                ? `Lab tests sent to ${clinicLab.name} successfully.`
+                : "Lab tests saved on appointment (no internal clinic lab configured).",
             data: appointment.clinicLabReferral
         });
     } catch (error) {
@@ -2054,8 +2231,6 @@ const sendAppointmentToClinicLab = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
-
-
 // ==========================================
 // 11. GET AVAILABLE CLINIC WARDS & BEDS FOR ADMISSION (With Auto-Release & Hold Duration)
 // @route   GET /api/clinic/doctor-panel/appointments/available-beds

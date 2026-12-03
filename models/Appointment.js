@@ -216,7 +216,7 @@ const appointmentSchema = new mongoose.Schema({
         requestedAt: { type: Date, default: Date.now },
         respondedAt: { type: Date, default: null }
     }],
-    // --- CLINIC PHARMACY REFERRAL (Direct Read-Only Display to Clinic Pharmacy) ---
+    // --- CLINIC PHARMACY REFERRAL ---
     clinicPharmacyReferral: {
         pharmacyId: { type: mongoose.Schema.Types.ObjectId, ref: 'Pharmacy', default: null },
         prescriptionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Prescription', default: null },
@@ -242,7 +242,9 @@ const appointmentSchema = new mongoose.Schema({
                 mealRelation: { type: String, default: "" },
                 customTimes: [{ type: String }]
             },
-            unitPrice: { type: Number, default: 0 }
+            unitPrice: { type: Number, default: 0 },
+            prescribedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null },
+            prescribedByName: { type: String, default: "" }
         }],
         notes: { type: String, default: "" },
         status: { type: String, enum: ['None', 'Sent', 'Dispensed', 'Cancelled'], default: 'None' },
@@ -250,7 +252,7 @@ const appointmentSchema = new mongoose.Schema({
         sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null }
     },
 
-    // --- CLINIC LAB REFERRAL (Direct Read-Only Display to Clinic Lab) ---
+     // --- CLINIC LAB REFERRAL ---
     clinicLabReferral: {
         labId: { type: mongoose.Schema.Types.ObjectId, ref: 'Lab', default: null },
         tests: [{
@@ -259,7 +261,9 @@ const appointmentSchema = new mongoose.Schema({
             itemType: { type: String, enum: ['LabTest', 'LabPackage', 'Manual'], default: 'LabTest' },
             name: { type: String, required: true },
             price: { type: Number, default: 0 },
-            instructions: { type: String, default: "" }
+            instructions: { type: String, default: "" },
+            prescribedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null },
+            prescribedByName: { type: String, default: "" }
         }],
         notes: { type: String, default: "" },
         priority: { type: String, enum: ['Routine', 'Urgent', 'Emergency'], default: 'Routine' },

@@ -6,6 +6,9 @@ const Bed = require('../../../models/Bed');
 const Ward = require('../../../models/Ward');
 const ReferredToAnotherDoctor = require('../../../models/ReferredToAnotherDoctor');
 const Doctor = require('../../../models/Doctor');
+const Clinic = require('../../../models/Clinic');
+const Pharmacy = require('../../../models/Pharmacy');
+const Lab = require('../../../models/Lab');
 const { getOpdTokenQueueStatus } = require('../../../utils/opdTokenHelper');
 const { sendPushNotification } = require('../../../utils/notification');
 const mongoose = require('mongoose');
@@ -491,10 +494,9 @@ const fetchCategoryAppointmentsList = async (req, res, categoryMode) => {
     }
 };
 
-
 // ==========================================
-// Shared Core: Full 360° Appointment Detail By ID (Includes All Referred Case & Combined Clinical Keys)
-// Used by: getClinicDoctorOpdById, getClinicDoctorIpdById, getClinicDoctorEmergencyById
+// Shared Core: Full 360° Appointment Detail By ID
+// (Shows Primary + Secondary/Bedside Doctor Treatments, Prescriptions, Medicines & Tests)
 // ==========================================
 const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
     try {
@@ -580,7 +582,9 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             });
         }
 
-        const [prescriptions, referralHistoryBundle] = await Promise.all([
+        const targetClinicId = appointment.clinicId?._id || appointment.clinicId || clinicId;
+
+        const [prescriptions, referralHistoryBundle, hasClinicPharmacy, hasClinicLab] = await Promise.all([
             Prescription.find({ appointmentId: appointment._id })
                 .populate('doctorId', 'name speciality qualification signatureImage profileImage')
                 .sort({ createdAt: -1 })
@@ -593,8 +597,22 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
                     previousDoctorPrescriptions: [],
                     previousMedicines: [],
                     previousLabTests: []
-                })
+                }),
+            targetClinicId
+                ? Pharmacy.exists({ clinicId: targetClinicId, isClinic: true, isActive: true })
+                : Promise.resolve(false),
+            targetClinicId
+                ? Lab.exists({ clinicId: targetClinicId, isClinic: true, isActive: true })
+                : Promise.resolve(false)
         ]);
+
+        const primaryDocIdStr = appointment.doctorId?._id ? String(appointment.doctorId._id) : null;
+        const primaryDoctorPrescriptions = prescriptions.filter(
+            (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) === primaryDocIdStr
+        );
+        const bedsideDoctorPrescriptions = prescriptions.filter(
+            (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) !== primaryDocIdStr
+        );
 
         const latestPrescription = prescriptions.length > 0 ? prescriptions[0] : null;
         const resolvedPatient = resolvePatientProfile(appointment);
@@ -602,6 +620,36 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             appointment.treatmentHistory,
             appointment.status
         );
+
+        // Detailed Secondary / Bedside Doctor Treatments (Feedback + Vitals + Medicines + Prescriptions)
+        const secondaryDoctorTreatments = (appointment.bedsideCareTeam || []).map((member) => {
+            const mDocId = member.doctorId?._id ? String(member.doctorId._id) : String(member.doctorId || '');
+            const memberPrescriptions = prescriptions.filter(
+                (rx) => rx.doctorId && String(rx.doctorId._id || rx.doctorId) === mDocId
+            );
+            const latestFb = Array.isArray(member.specialistFeedback) && member.specialistFeedback.length > 0
+                ? member.specialistFeedback[member.specialistFeedback.length - 1]
+                : null;
+
+            return {
+                doctor: member.doctorId || null,
+                roleType: member.roleType || 'Secondary-Doctor',
+                status: member.status,
+                priority: member.priority,
+                requestReason: member.requestReason,
+                patientConditionAtRequest: member.patientConditionAtRequest,
+                rejectionReason: member.rejectionReason || "",
+                startTime: member.startTime || null,
+                endTime: member.endTime || null,
+                durationDisplay: member.durationDisplay || "",
+                latestVitals: latestFb?.vitals || null,
+                specialistFeedback: member.specialistFeedback || [],
+                recommendedMedicines: member.recommendedMedicines || [],
+                prescriptions: memberPrescriptions,
+                requestedAt: member.requestedAt,
+                respondedAt: member.respondedAt
+            };
+        });
 
         const treatmentTeamTimeline = [];
         if (appointment.doctorId) {
@@ -619,51 +667,68 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
                 role: "Primary Attending Doctor",
                 joinedAt: primaryShift ? primaryShift.startTime : (appointment.startDate || appointment.createdAt),
                 endedAt: primaryShift?.endTime || null,
-                duration: primaryShift?.durationDisplay || ""
+                duration: primaryShift?.durationDisplay || "",
+                prescriptions: primaryDoctorPrescriptions
             });
         }
 
-        if (Array.isArray(appointment.bedsideCareTeam) && appointment.bedsideCareTeam.length > 0) {
-            appointment.bedsideCareTeam.forEach((member) => {
-                if (member.doctorId) {
-                    treatmentTeamTimeline.push({
-                        doctorId: member.doctorId._id,
-                        name: member.doctorId.name,
-                        speciality: member.doctorId.speciality,
-                        qualification: member.doctorId.qualification || "MBBS",
-                        profileImage: member.doctorId.profileImage || null,
-                        role: member.roleType || "Secondary-Doctor",
-                        status: member.status,
-                        priority: member.priority,
-                        requestReason: member.requestReason,
-                        requestedAt: member.requestedAt,
-                        respondedAt: member.respondedAt
-                    });
-                }
-            });
-        }
+        secondaryDoctorTreatments.forEach((sec) => {
+            if (sec.doctor) {
+                treatmentTeamTimeline.push({
+                    doctorId: sec.doctor._id,
+                    name: sec.doctor.name,
+                    speciality: sec.doctor.speciality,
+                    qualification: sec.doctor.qualification || "MBBS",
+                    profileImage: sec.doctor.profileImage || null,
+                    role: sec.roleType,
+                    status: sec.status,
+                    priority: sec.priority,
+                    requestReason: sec.requestReason,
+                    requestedAt: sec.requestedAt,
+                    respondedAt: sec.respondedAt,
+                    specialistFeedback: sec.specialistFeedback,
+                    recommendedMedicines: sec.recommendedMedicines,
+                    prescriptions: sec.prescriptions
+                });
+            }
+        });
 
-        const currentDoctorName = appointment.doctorId?.name || "Current Doctor";
+        // Accurate attribution per prescription + bedside medicines + pharmacy referral
         const currentMedicines = [];
         prescriptions.forEach((rx) => {
+            const docName = rx.doctorId?.name || appointment.doctorId?.name || "Doctor";
+            const isSec = rx.doctorId && String(rx.doctorId._id || rx.doctorId) !== primaryDocIdStr;
             if (Array.isArray(rx.medicines)) {
                 rx.medicines.forEach((m) => {
                     currentMedicines.push({
                         ...m,
-                        prescribedByDoctor: currentDoctorName,
+                        prescribedByDoctor: docName,
+                        doctorRole: isSec ? 'Secondary-Doctor' : 'Primary-Doctor',
                         sourceBookingId: appointment.bookingId,
-                        source: 'Current-Doctor-Prescription'
+                        source: isSec ? 'Secondary-Doctor-Prescription' : 'Primary-Doctor-Prescription'
                     });
                 });
             }
+        });
+        secondaryDoctorTreatments.forEach((sec) => {
+            const docName = sec.doctor?.name || "Secondary Doctor";
+            (sec.recommendedMedicines || []).forEach((rm) => {
+                currentMedicines.push({
+                    ...rm,
+                    prescribedByDoctor: docName,
+                    doctorRole: sec.roleType,
+                    sourceBookingId: appointment.bookingId,
+                    source: 'Secondary-Doctor-Bedside'
+                });
+            });
         });
         if (appointment.clinicPharmacyReferral?.medicines?.length > 0) {
             appointment.clinicPharmacyReferral.medicines.forEach((pm) => {
                 currentMedicines.push({
                     ...pm,
-                    prescribedByDoctor: currentDoctorName,
+                    prescribedByDoctor: pm.prescribedByName || appointment.doctorId?.name || "Doctor",
                     sourceBookingId: appointment.bookingId,
-                    source: 'Current-Doctor-Clinic-Pharmacy'
+                    source: 'Clinic-Pharmacy-Referral'
                 });
             });
         }
@@ -671,7 +736,7 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
         const currentLabTests = (appointment.clinicLabReferral?.tests || []).map((lt) => ({
             ...lt,
             priority: appointment.clinicLabReferral?.priority || 'Routine',
-            prescribedByDoctor: currentDoctorName,
+            prescribedByDoctor: lt.prescribedByName || appointment.doctorId?.name || "Doctor",
             sourceBookingId: appointment.bookingId,
             sentAt: appointment.clinicLabReferral?.sentAt || null
         }));
@@ -683,11 +748,13 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
             doctor: appointment.doctorId || null,
             vitals: appointment.clinicalSummary?.vitals || null,
             clinicalSummary: appointment.clinicalSummary || null,
-            prescriptions,
+            prescriptions: primaryDoctorPrescriptions,
+            allPrescriptionsOnCase: prescriptions,
             prescribedMedicinesToPharmacy: appointment.clinicPharmacyReferral || null,
             prescribedLabTests: appointment.clinicLabReferral || null,
             admissionReferral: appointment.admissionReferral || null,
-            secondaryOpinions: appointment.bedsideCareTeam || []
+            secondaryOpinions: appointment.bedsideCareTeam || [],
+            secondaryDoctorTreatments
         };
 
         const combinedClinicalView = {
@@ -771,10 +838,26 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
         );
         const myBedsideEntry = Array.isArray(appointment.bedsideCareTeam)
             ? appointment.bedsideCareTeam.find(
-                (m) => m.doctorId && m.doctorId._id?.toString() === String(doctorId)
+                (m) => m.doctorId && (String(m.doctorId._id || m.doctorId) === String(doctorId))
             )
             : null;
+        const isBedsideCase = Boolean(myBedsideEntry && !isPrimaryDoctor);
         const acceptanceState = appointment.doctorAcceptanceStatus || 'Pending';
+
+        let doctorRoleInCase = 'PRIMARY';
+        if (isPendingHandoverTarget && !isPrimaryDoctor) doctorRoleInCase = 'INCOMING_TRANSFER';
+        else if (isBedsideCase) doctorRoleInCase = 'BEDSIDE';
+
+        let ipdCaseStatusEnum = null;
+        if (categoryMode === 'IPD') {
+            ipdCaseStatusEnum = 'PENDING';
+            if (appointment.status === 'In-Progress') ipdCaseStatusEnum = 'ADMITTED';
+            else if (appointment.status === 'Discharge-Pending') ipdCaseStatusEnum = 'DISCHARGE_PENDING';
+            else if (appointment.status === 'Completed') ipdCaseStatusEnum = 'DISCHARGED';
+            else if (['Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'].includes(appointment.status)) {
+                ipdCaseStatusEnum = 'CANCELLED';
+            }
+        }
 
         return res.status(200).json({
             success: true,
@@ -784,10 +867,20 @@ const fetchCategoryAppointmentById = async (req, res, categoryMode) => {
                 ...appointment,
                 categoryTag: categoryMode,
                 isReferredCase: isReferred,
+                doctorRoleInCase,
+                isBedsideCase,
+                ...(ipdCaseStatusEnum ? { ipdCaseStatusEnum } : {}),
+                clinicFacilities: {
+                    hasClinicPharmacy: Boolean(hasClinicPharmacy),
+                    hasClinicLab: Boolean(hasClinicLab)
+                },
                 tokenQueueStatus,
                 resolvedPatient,
                 treatmentHistory: enrichedTreatmentHistory,
                 treatmentTeamTimeline,
+                secondaryDoctorTreatments,
+                primaryDoctorPrescriptions,
+                bedsideDoctorPrescriptions,
                 stayCalculation,
                 billingSummary,
                 clinicalFiles,

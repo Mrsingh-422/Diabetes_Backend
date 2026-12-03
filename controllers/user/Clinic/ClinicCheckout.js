@@ -468,7 +468,7 @@ const bookClinicOrder = async (req, res) => {
 };
 
 // ==========================================
-// 💳 3. VERIFY RAZORPAY PAYMENT (OPD Token + Removes Bed Hold & Marks OPD Referral 'Admitted')
+// 💳 3. VERIFY RAZORPAY PAYMENT (Sets 'Confirmed' Only — Doctor Start Moves IPD to 'In-Progress')
 // ==========================================
 const verifyClinicPayment = async (req, res) => {
     try {
@@ -518,7 +518,7 @@ const verifyClinicPayment = async (req, res) => {
 
         booking.paymentStatus = 'Paid';
         booking.paymentMethod = 'Online';
-        booking.status = booking.bookingType === 'Admission' ? 'In-Progress' : 'Confirmed';
+        booking.status = 'Confirmed'; // Remains Confirmed until Doctor explicitly starts treatment
         booking.admissionHoldExpiresAt = null;
         booking.paymentDetails = {
             razorpayPaymentId,

@@ -949,7 +949,7 @@ const getClinicPendingAdmissionHolds = async (req, res) => {
     }
 };
 // ==========================================
-// 🛏️ 10. CLINIC RECEPTION COLLECTS ADMISSION DEPOSIT (Removes Hold, Allots Bed & Marks OPD Referral 'Admitted')
+// 🛏️ 10. CLINIC RECEPTION COLLECTS ADMISSION DEPOSIT (Allots Bed & Sets 'Confirmed' Until Doctor Starts)
 // @route   PATCH /api/clinic/booking/admission/collect-payment/:id
 // ==========================================
 const collectClinicAdmissionCounterPayment = async (req, res) => {
@@ -997,7 +997,7 @@ const collectClinicAdmissionCounterPayment = async (req, res) => {
         await bed.save();
 
         appointment.paymentStatus = 'Paid';
-        appointment.status = 'In-Progress';
+        appointment.status = 'Confirmed'; // Remains Confirmed until Doctor explicitly starts treatment
         appointment.admissionHoldExpiresAt = null;
         appointment.paymentDetails = {
             method: String(rawPaymentMode).trim(),

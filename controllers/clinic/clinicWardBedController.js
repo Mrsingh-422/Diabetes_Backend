@@ -533,7 +533,7 @@ const updateClinicBedStatus = async (req, res) => {
 };
 
 // ==========================================
-// 9. ADMIT PATIENT TO BED (Daycare / Admission Desk)
+// 9. ADMIT PATIENT TO BED (Sets 'Confirmed' Until Doctor Starts IPD Treatment)
 // Endpoint: POST /api/clinic/wards/admit-patient
 // ==========================================
 const admitPatientToClinicBed = async (req, res) => {
@@ -541,7 +541,6 @@ const admitPatientToClinicBed = async (req, res) => {
         const clinicId = req.user.id;
         const { appointmentId, bedId, startDate, endDate } = req.body;
 
-        // 1. Fetch Target Bed
         const bed = await Bed.findOne({ _id: bedId, clinicId });
         if (!bed) {
             return res.status(404).json({ success: false, message: "Selected Bed unit not found." });
@@ -551,7 +550,6 @@ const admitPatientToClinicBed = async (req, res) => {
             return res.status(400).json({ success: false, message: "Selected bed is currently under maintenance." });
         }
 
-        // 2. Fetch Target Appointment
         const appointment = await Appointment.findOne({ _id: appointmentId, clinicId });
         if (!appointment) {
             return res.status(404).json({ success: false, message: "Patient appointment record not found." });
@@ -560,7 +558,6 @@ const admitPatientToClinicBed = async (req, res) => {
         const start = startDate ? moment(startDate).startOf('day').toDate() : (appointment.startDate || moment().startOf('day').toDate());
         const end = endDate ? moment(endDate).endOf('day').toDate() : (appointment.endDate || moment().add(1, 'days').endOf('day').toDate());
 
-        // 3. Strict Overlap / Double-Booking Check
         const isAlreadyBooked = await Appointment.findOne({
             _id: { $ne: appointmentId },
             clinicId,
@@ -579,32 +576,30 @@ const admitPatientToClinicBed = async (req, res) => {
             });
         }
 
-        // 4. Update Bed physical status to Occupied
         bed.status = 'Occupied';
+        bed.holdExpiresAt = null;
         bed.currentAppointmentId = appointment._id;
         await bed.save();
 
-        // 5. Update Ward available count
         const ward = await Ward.findById(bed.wardId);
         if (ward && ward.availableBeds > 0) {
             ward.availableBeds -= 1;
             await ward.save();
         }
 
-        // 6. Update Appointment details
         appointment.bedId = bedId;
         appointment.bedNumber = bed.bedNumber;
         appointment.wardName = ward ? ward.name : appointment.wardName;
         appointment.startDate = start;
         appointment.endDate = end;
         appointment.bookingType = 'Admission';
-        appointment.status = 'In-Progress'; // Physical check-in
+        appointment.status = 'Confirmed'; // Remains Confirmed until Doctor calls Start IPD
 
         await appointment.save();
 
         res.json({
             success: true,
-            message: `Patient successfully admitted to ${ward ? ward.name : 'Ward'} - Bed ${bed.bedNumber}.`,
+            message: `Patient admitted to ${ward ? ward.name : 'Ward'} - Bed ${bed.bedNumber}. Waiting for Doctor to start IPD care.`,
             data: appointment
         });
 
@@ -613,7 +608,6 @@ const admitPatientToClinicBed = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 10. ASSIGN DOCTOR TO ADMISSION / APPOINTMENT
 // Endpoint: POST /api/clinic/wards/assign-doctor
