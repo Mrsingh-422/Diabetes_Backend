@@ -16,7 +16,7 @@ const appointmentSchema = new mongoose.Schema({
     bedId: { type: mongoose.Schema.Types.ObjectId, ref: 'Bed', default: null },
     wardId: { type: mongoose.Schema.Types.ObjectId, ref: 'Ward', default: null },
     opdAppointmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Appointment', default: null },
-    
+
     admissionHoldExpiresAt: { type: Date, default: null },
     admissionHoldMinutes: { type: Number, default: 30 },
     isReferredCase: { type: Boolean, default: false },
@@ -181,7 +181,7 @@ const appointmentSchema = new mongoose.Schema({
         conditionDuringDischarge: { type: String, default: "" },
         dischargeSummaryPdf: { type: String, default: null }
     },
-    
+
     // --- SECONDARY DOCTORS / BEDSIDE CARE TEAM ---
     bedsideCareTeam: [{
         doctorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', required: true },
@@ -243,16 +243,29 @@ const appointmentSchema = new mongoose.Schema({
                 customTimes: [{ type: String }]
             },
             unitPrice: { type: Number, default: 0 },
+            isAvailable: { type: Boolean, default: true },  // 👈 Tick (true) / Untick (false)
+            isTicked: { type: Boolean, default: true },     // 👈 Tick (true) / Untick (false)
+            medicineNote: { type: String, default: "" },    // 👈 Per-medicine unavailable note
             prescribedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null },
             prescribedByName: { type: String, default: "" }
         }],
         notes: { type: String, default: "" },
+        medicineNote: { type: String, default: "" },        // 👈 Overall unavailable medicine note
+        totalPharmacyAmount: { type: Number, default: 0 },
+        // 👇 NEW PAYMENT FIELDS (Same as Clinic Lab)
+        paymentMode: { type: String, enum: ['Online', 'Offline', ''], default: '' },
+        paymentNotemessage: { type: String, default: "" },
+        paymentStatus: { type: String, enum: ['Pending', 'Paid'], default: 'Pending' },
+        paidAt: { type: Date, default: null },
         status: { type: String, enum: ['None', 'Sent', 'Dispensed', 'Cancelled'], default: 'None' },
+        acceptanceStatus: { type: String, enum: ['Pending', 'Accepted', 'Rejected'], default: 'Pending' }, // 👈 Add
+        rejectionReason: { type: String, default: "" },                                                   // 👈 Add
+        respondedAt: { type: Date, default: null },                                                       // 👈 Add
         sentAt: { type: Date, default: null },
         sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null }
     },
 
-     // --- CLINIC LAB REFERRAL ---
+    // --- CLINIC LAB REFERRAL ---
     clinicLabReferral: {
         labId: { type: mongoose.Schema.Types.ObjectId, ref: 'Lab', default: null },
         tests: [{
@@ -262,12 +275,26 @@ const appointmentSchema = new mongoose.Schema({
             name: { type: String, required: true },
             price: { type: Number, default: 0 },
             instructions: { type: String, default: "" },
+            isAvailable: { type: Boolean, default: true }, // 👈 Tick (true) / Untick (false)
+            isTicked: { type: Boolean, default: true },    // 👈 Tick (true) / Untick (false)
+            testNote: { type: String, default: "" },       // 👈 Per-test unavailable note
             prescribedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null },
             prescribedByName: { type: String, default: "" }
         }],
         notes: { type: String, default: "" },
+        testNote: { type: String, default: "" },
         priority: { type: String, enum: ['Routine', 'Urgent', 'Emergency'], default: 'Routine' },
         status: { type: String, enum: ['None', 'Sent', 'Sample-Collected', 'Report-Ready', 'Cancelled'], default: 'None' },
+        acceptanceStatus: { type: String, enum: ['Pending', 'Accepted', 'Rejected'], default: 'Pending' }, // 👈 Add
+        rejectionReason: { type: String, default: "" },                                                   // 👈 Add
+        respondedAt: { type: Date, default: null },
+        // 👇 NEW PAYMENT FIELDS
+        paymentMode: { type: String, enum: ['Online', 'Offline', ''], default: '' },
+        paymentNotemessage: { type: String, default: "" },
+        paymentStatus: { type: String, enum: ['Pending', 'Paid'], default: 'Pending' },
+        totalLabAmount: { type: Number, default: 0 },
+
+        paidAt: { type: Date, default: null },
         sentAt: { type: Date, default: null },
         sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null }
     },

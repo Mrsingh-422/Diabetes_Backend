@@ -18,7 +18,8 @@ const {
     getClinicDoctorReferredCaseById,
     transferClinicIpdPatient,
     respondToClinicIpdTransfer,
-    completeClinicIpdCaseByDoctor
+    completeClinicIpdCaseByDoctor,
+    getClinicDoctorBedsideCasesList
 } = require('../../../controllers/clinic/clinicDoctorPannel/clinicDocCases');
 
 // Base Route: /api/clinic/doctor-panel
@@ -37,6 +38,9 @@ router.get('/referred/appointments', protect('clinic-doctor'), getClinicDoctorRe
 // not needed router.get('/referred/appointments/:id', protect('clinic-doctor'), getClinicDoctorReferredCaseById);
 router.get('/referred/appointments/:id', protect('clinic-doctor'), getClinicDoctorReferredCaseById);
 
+
+// --- BEDSIDE CASES ONLY (OPD + IPD + EMERGENCY) ---
+router.get('/bedside/appointments', protect('clinic-doctor'), getClinicDoctorBedsideCasesList);
 
 // --- IPD (Ward / Bed Admissions) ---
 router.get('/ipd/appointments', protect('clinic-doctor'), getClinicDoctorIpdList);

@@ -5,17 +5,21 @@ const { protect } = require('../../../middleware/authMiddleware');
 const { doctorReportUploads } = require('../../../middleware/multer');
 const {
     getClinicLabTestsCatalog,
+    respondToClinicLabReferral,
     addOrUpdateClinicLabTests,
     updateClinicLabStatusAndReports,
-    removeClinicLabAppointmentTest
+    markClinicLabSampleCollected,
+    toggleClinicLabTestAvailability
 } = require('../../../controllers/clinic/clinicLabPanel/clinicLabAppointment');
 
-//////  Emdpoint: /api/clinic/lab-panel
+// Base URL: /api/clinic/lab-panel
 
-// Lab Catalog + POST Tests & Prices + Status/Reports + Remove Test
-router.get('/tests-catalog', protect( 'clinic-lab'), getClinicLabTestsCatalog);
-router.post('/doctor-referrals/:appointmentId/tests', protect( 'clinic-lab'), doctorReportUploads, addOrUpdateClinicLabTests);
-router.patch('/doctor-referrals/:appointmentId/status', protect( 'clinic-lab'), doctorReportUploads, updateClinicLabStatusAndReports);
-router.delete('/doctor-referrals/:appointmentId/tests/:testEntryId', protect( 'clinic-lab'), removeClinicLabAppointmentTest);
+router.get('/tests-catalog', protect('clinic-lab'), getClinicLabTestsCatalog);
+router.patch('/doctor-referrals/:appointmentId/respond', protect('clinic-lab'), respondToClinicLabReferral); 
+router.patch('/doctor-referrals/:appointmentId/sample-collected', protect('clinic-lab'), markClinicLabSampleCollected); 
+
+router.post('/doctor-referrals/:appointmentId/tests', protect('clinic-lab'), doctorReportUploads, addOrUpdateClinicLabTests);
+router.patch('/doctor-referrals/:appointmentId/status', protect('clinic-lab'), doctorReportUploads, updateClinicLabStatusAndReports);
+router.patch('/doctor-referrals/:appointmentId/tests/:testEntryId/availability', protect('clinic-lab'), toggleClinicLabTestAvailability); 
 
 module.exports = router;

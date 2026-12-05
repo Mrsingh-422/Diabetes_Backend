@@ -10,30 +10,14 @@ const { sendPushNotification } = require('../../../utils/notification');
 const mongoose = require('mongoose');
 
 // ==========================================
-// Helper 1: Resolve Clinic & Clinic-Lab Context (Handles both Clinic & clinic-lab tokens safely)
+// Helper 1: Resolve Clinic-Lab Context (Only clinic-lab role allowed)
 // ==========================================
 const resolveLabContext = async (user) => {
-    const modelName = user?.constructor?.modelName || '';
     const role = String(user?.role || '').toLowerCase();
 
-    // Case 1: Logged-in as Clinic (Clinic schema does not store a 'role' field)
-    if (modelName === 'Clinic' || role === 'clinic') {
-        const clinicId = user._id || user.id;
-        const clinicLab = await Lab.findOne({ clinicId, isClinic: true })
-            .select('_id name clinicId isClinic isActive')
-            .lean();
-
+    if (role === 'clinic-lab' && user?.clinicId) {
         return {
-            clinicId,
-            labId: clinicLab?._id || null,
-            clinicLab
-        };
-    }
-
-    // Case 2: Logged-in as Clinic-Lab
-    if (role === 'clinic-lab' || (user?.isClinic && user?.clinicId)) {
-        return {
-            clinicId: user.clinicId || null,
+            clinicId: user.clinicId,
             labId: user._id || user.id,
             clinicLab: user
         };
@@ -77,8 +61,8 @@ const parseJsonField = (val, fallback = []) => {
 
 // ==========================================
 // 1. GET CLINIC LAB TESTS & PACKAGES CATALOG
-// @route   GET /api/clinic/lab/tests-catalog?search=...&category=...
-// @access  Private (Clinic or Clinic Lab)
+// @route   GET /api/clinic/lab-panel/tests-catalog?search=...&category=...
+// @access  Private (clinic-lab)
 // ==========================================
 const getClinicLabTestsCatalog = async (req, res) => {
     try {
@@ -230,10 +214,201 @@ const getClinicLabTestsCatalog = async (req, res) => {
 };
 
 // ==========================================
-// 2. POST PERFORMED LAB TESTS & PRICES INTO PATIENT APPOINTMENT DETAILS
-// (Syncs 100% with GET /doctor-referrals, GET /doctor-referrals/:appointmentId & Doctor Panel)
-// @route   POST /api/clinic/lab/doctor-referrals/:appointmentId/tests
-// @access  Private (Clinic or Clinic Lab)
+// 2. CLINIC LAB ACCEPTS OR REJECTS (WITH REASON) AN INCOMING LAB APPOINTMENT REQUEST
+// @route   PATCH /api/clinic/lab-panel/doctor-referrals/:appointmentId/respond
+// @access  Private (clinic-lab)
+// ==========================================
+const respondToClinicLabReferral = async (req, res) => {
+    try {
+        const { clinicId, labId, clinicLab } = await resolveLabContext(req.user);
+        if (!clinicId || !labId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access Denied: Only an active Clinic Lab can accept or reject lab requests.'
+            });
+        }
+
+        const idQuery = buildIdQuery(
+            req.params.appointmentId || req.params.id || req.body?.appointmentId || req.body?.bookingId
+        );
+        if (!idQuery) {
+            return res.status(400).json({
+                success: false,
+                message: 'Valid appointmentId or bookingId is required.'
+            });
+        }
+
+        const rawAction = String(req.body?.action || req.body?.status || '').trim().toLowerCase();
+        let normalizedAction = null;
+        if (['accept', 'accepted'].includes(rawAction)) {
+            normalizedAction = 'Accepted';
+        } else if (['reject', 'rejected', 'decline', 'declined'].includes(rawAction)) {
+            normalizedAction = 'Rejected';
+        }
+
+        if (!normalizedAction) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid action ('Accept' or 'Reject') is required."
+            });
+        }
+
+        const cleanReason = String(
+            req.body?.rejectionReason || req.body?.reason || ''
+        ).trim();
+
+        if (normalizedAction === 'Rejected' && !cleanReason) {
+            return res.status(400).json({
+                success: false,
+                message: 'Rejection reason is mandatory when rejecting a lab appointment request.'
+            });
+        }
+
+        const appointment = await Appointment.findOne({ $and: [idQuery, { clinicId }] });
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Appointment not found or does not belong to your clinic.'
+            });
+        }
+
+        const blockedAppointmentStatuses = [
+            'Cancelled-By-User',
+            'Cancelled-By-Doctor',
+            'Cancelled-By-Clinic',
+            'No-Show'
+        ];
+        if (blockedAppointmentStatuses.includes(appointment.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot respond because appointment is already '${appointment.status}'.`
+            });
+        }
+
+        const currentReferral = appointment.clinicLabReferral;
+        if (!currentReferral || currentReferral.status === 'None') {
+            return res.status(400).json({
+                success: false,
+                message: 'No doctor-referred lab request found on this appointment.'
+            });
+        }
+
+        const currentAcceptance = currentReferral.acceptanceStatus || 'Pending';
+
+        if (normalizedAction === 'Accepted') {
+            if (currentAcceptance === 'Accepted') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'This lab appointment request has already been Accepted.'
+                });
+            }
+            if (currentAcceptance === 'Rejected' || currentReferral.status === 'Cancelled') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot accept a lab request that was already Rejected/Cancelled.'
+                });
+            }
+        } else {
+            // Reject validation
+            if (currentAcceptance === 'Rejected' || currentReferral.status === 'Cancelled') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'This lab appointment request has already been Rejected.'
+                });
+            }
+            if (['Sample-Collected', 'Report-Ready'].includes(currentReferral.status)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot reject request because lab status is already '${currentReferral.status}'.`
+                });
+            }
+        }
+
+        const now = new Date();
+        const labDisplayName = clinicLab?.name || 'Clinic Lab';
+
+        appointment.clinicLabReferral.labId = labId;
+        appointment.clinicLabReferral.acceptanceStatus = normalizedAction;
+        appointment.clinicLabReferral.respondedAt = now;
+
+        if (normalizedAction === 'Accepted') {
+            appointment.clinicLabReferral.rejectionReason = '';
+            if (req.body?.notes !== undefined) {
+                appointment.clinicLabReferral.notes = String(req.body.notes).trim();
+            }
+            if (!appointment.clinicLabReferral.status || appointment.clinicLabReferral.status === 'None') {
+                appointment.clinicLabReferral.status = 'Sent';
+            }
+        } else {
+            appointment.clinicLabReferral.rejectionReason = cleanReason;
+            appointment.clinicLabReferral.status = 'Cancelled';
+        }
+
+        await appointment.save();
+
+        const notifyDoctorId = appointment.clinicLabReferral.sentBy || appointment.doctorId;
+
+        Promise.allSettled([
+            notifyDoctorId
+                ? sendPushNotification(
+                    notifyDoctorId,
+                    'doctor',
+                    normalizedAction === 'Accepted' ? 'Lab Request Accepted' : 'Lab Request Rejected',
+                    normalizedAction === 'Accepted'
+                        ? `${labDisplayName} accepted the lab test request for #${appointment.bookingId}.`
+                        : `${labDisplayName} rejected the lab test request for #${appointment.bookingId}. Reason: "${cleanReason}"`,
+                    {
+                        appointmentId: String(appointment._id),
+                        bookingId: String(appointment.bookingId || ''),
+                        acceptanceStatus: normalizedAction,
+                        rejectionReason: normalizedAction === 'Rejected' ? cleanReason : '',
+                        type: normalizedAction === 'Accepted' ? 'CLINIC_LAB_ACCEPTED' : 'CLINIC_LAB_REJECTED'
+                    }
+                )
+                : Promise.resolve(),
+            appointment.userId
+                ? sendPushNotification(
+                    appointment.userId,
+                    'user',
+                    normalizedAction === 'Accepted' ? 'Lab Appointment Accepted' : 'Lab Request Declined',
+                    normalizedAction === 'Accepted'
+                        ? `${labDisplayName} accepted your lab test request for #${appointment.bookingId}.`
+                        : `${labDisplayName} could not process your lab test request for #${appointment.bookingId}. Reason: "${cleanReason}"`,
+                    {
+                        appointmentId: String(appointment._id),
+                        bookingId: String(appointment.bookingId || ''),
+                        acceptanceStatus: normalizedAction,
+                        type: normalizedAction === 'Accepted' ? 'CLINIC_LAB_ACCEPTED' : 'CLINIC_LAB_REJECTED'
+                    }
+                )
+                : Promise.resolve()
+        ]).catch(() => {});
+
+        return res.status(200).json({
+            success: true,
+            action: normalizedAction,
+            acceptanceStatus: normalizedAction,
+            rejectionReason: normalizedAction === 'Rejected' ? cleanReason : '',
+            message: normalizedAction === 'Accepted'
+                ? `Lab appointment request #${appointment.bookingId} accepted successfully.`
+                : `Lab appointment request #${appointment.bookingId} rejected.`,
+            data: {
+                appointmentId: appointment._id,
+                bookingId: appointment.bookingId,
+                clinicLabReferral: appointment.clinicLabReferral
+            }
+        });
+    } catch (error) {
+        console.error('Respond To Clinic Lab Referral Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// 3. POST PERFORMED LAB TESTS, TICK/UNTICK AVAILABILITY, TEST NOTE & PAYMENT INFO
+// (Never deletes existing doctor-referred tests)
+// @route   POST /api/clinic/lab-panel/doctor-referrals/:appointmentId/tests
+// @access  Private (clinic-lab)
 // ==========================================
 const addOrUpdateClinicLabTests = async (req, res) => {
     try {
@@ -271,19 +446,76 @@ const addOrUpdateClinicLabTests = async (req, res) => {
             });
         }
 
-        const body = req.body || {};
-        const rawTestsInput = parseJsonField(body.tests, []);
-
-        if (!Array.isArray(rawTestsInput) || rawTestsInput.length === 0) {
+        if (
+            appointment.clinicLabReferral?.acceptanceStatus === 'Rejected' ||
+            appointment.clinicLabReferral?.status === 'Cancelled'
+        ) {
             return res.status(400).json({
                 success: false,
-                message: 'Please provide at least one test in tests[] array with name and price.'
+                message: 'Cannot update tests because this lab referral request was Rejected/Cancelled.'
             });
         }
 
-        const formattedIncomingTests = [];
+        const body = req.body || {};
+        const rawTestsInput = parseJsonField(body.tests, []);
+        const currentReferral = appointment.clinicLabReferral || {};
+
+        // Payment Mode Validation ('Online' or 'Offline')
+        const rawPaymentMode = body.paymentMode !== undefined ? body.paymentMode : body.paymentMethod;
+        let resolvedPaymentMode = currentReferral.paymentMode || '';
+        if (rawPaymentMode !== undefined && rawPaymentMode !== null && String(rawPaymentMode).trim() !== '') {
+            const cleanMode = String(rawPaymentMode).trim().toLowerCase();
+            if (cleanMode === 'online') {
+                resolvedPaymentMode = 'Online';
+            } else if (cleanMode === 'offline') {
+                resolvedPaymentMode = 'Offline';
+            } else {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid paymentMode. Allowed values: 'Online' or 'Offline'."
+                });
+            }
+        }
+
+        // Payment Note Message
+        const rawPaymentNote =
+            body.paymentNotemessage !== undefined
+                ? body.paymentNotemessage
+                : (body.paymentNoteMessage !== undefined ? body.paymentNoteMessage : body.paymentNote);
+
+        const resolvedPaymentNotemessage =
+            rawPaymentNote !== undefined && rawPaymentNote !== null
+                ? String(rawPaymentNote).trim()
+                : (currentReferral.paymentNotemessage || '');
+
+        let finalTests = Array.isArray(currentReferral.tests)
+            ? currentReferral.tests.map((t) => (typeof t.toObject === 'function' ? t.toObject() : { ...t }))
+            : [];
+
+        if (!Array.isArray(rawTestsInput) || (rawTestsInput.length === 0 && finalTests.length === 0)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please provide at least one test in tests[] array.'
+            });
+        }
+
+        // Non-destructive upsert: existing doctor-referred tests are NEVER deleted
         for (const item of rawTestsInput) {
             if (!item || typeof item !== 'object') continue;
+
+            const entryId = item._id && mongoose.Types.ObjectId.isValid(item._id) ? String(item._id) : null;
+            const reqTestId = item.testId && mongoose.Types.ObjectId.isValid(item.testId) ? String(item.testId) : null;
+            const reqPkgId = item.packageId && mongoose.Types.ObjectId.isValid(item.packageId) ? String(item.packageId) : null;
+            const reqName = String(item.name || item.testName || '').trim();
+
+            const matchIndex = finalTests.findIndex((existing) => {
+                if (entryId && existing._id && String(existing._id) === entryId) return true;
+                if (reqTestId && existing.testId && String(existing.testId) === reqTestId) return true;
+                if (reqPkgId && existing.packageId && String(existing.packageId) === reqPkgId) return true;
+                return existing.name && reqName && existing.name.trim().toLowerCase() === reqName.toLowerCase();
+            });
+
+            const existingTest = matchIndex !== -1 ? finalTests[matchIndex] : null;
 
             const hasExplicitPrice = item.price !== undefined && item.price !== null && String(item.price).trim() !== '';
             const explicitPrice = hasExplicitPrice ? Number(item.price) : null;
@@ -291,117 +523,123 @@ const addOrUpdateClinicLabTests = async (req, res) => {
             if (hasExplicitPrice && (Number.isNaN(explicitPrice) || explicitPrice < 0)) {
                 return res.status(400).json({
                     success: false,
-                    message: `Invalid price for test '${item.name || item.testId || item.packageId || 'Unknown'}'. Price must be 0 or greater.`
+                    message: `Invalid price for test '${reqName || existingTest?.name || 'Unknown'}'. Price must be 0 or greater.`
                 });
             }
 
-            if (item.packageId && mongoose.Types.ObjectId.isValid(item.packageId)) {
-                const pkg = await LabPackage.findById(item.packageId).select('packageName offerPrice mrp precaution').lean();
-                const masterPkg = !pkg
-                    ? await MasterLabPackage.findById(item.packageId).select('packageName standardMRP').lean()
+            const isTickedVal = resolveLabTickBoolean(
+                item,
+                existingTest ? (existingTest.isTicked !== false && existingTest.isAvailable !== false) : true
+            );
+
+            const itemTestNote = item.testNote !== undefined
+                ? String(item.testNote).trim()
+                : (existingTest?.testNote || '');
+
+            if (reqPkgId || (existingTest && existingTest.packageId && !reqTestId)) {
+                const lookupPkgId = reqPkgId || String(existingTest.packageId);
+                const pkg = mongoose.Types.ObjectId.isValid(lookupPkgId)
+                    ? await LabPackage.findById(lookupPkgId).select('packageName offerPrice mrp precaution').lean()
+                    : null;
+                const masterPkg = !pkg && mongoose.Types.ObjectId.isValid(lookupPkgId)
+                    ? await MasterLabPackage.findById(lookupPkgId).select('packageName standardMRP').lean()
                     : null;
 
-                const resolvedName = String(item.name || pkg?.packageName || masterPkg?.packageName || '').trim();
+                const resolvedName = reqName || existingTest?.name || pkg?.packageName || masterPkg?.packageName || '';
                 if (!resolvedName) continue;
 
                 const resolvedPrice = explicitPrice !== null
                     ? explicitPrice
-                    : Number(pkg?.offerPrice ?? pkg?.mrp ?? masterPkg?.standardMRP ?? 0);
+                    : (existingTest?.price !== undefined
+                        ? Number(existingTest.price)
+                        : Number(pkg?.offerPrice ?? pkg?.mrp ?? masterPkg?.standardMRP ?? 0));
 
-                formattedIncomingTests.push({
-                    _entryId: item._id && mongoose.Types.ObjectId.isValid(item._id) ? String(item._id) : null,
+                const updatedEntry = {
+                    ...(existingTest || {}),
                     testId: null,
-                    packageId: pkg ? pkg._id : null,
+                    packageId: pkg ? pkg._id : (existingTest?.packageId || null),
                     itemType: 'LabPackage',
                     name: resolvedName,
                     price: resolvedPrice,
-                    instructions: String(item.instructions ?? pkg?.precaution ?? '').trim()
-                });
-            } else if (item.testId && mongoose.Types.ObjectId.isValid(item.testId)) {
-                const testDoc = await LabTest.findById(item.testId).select('testName discountPrice amount precaution').lean();
-                const masterTest = !testDoc
-                    ? await MasterLabTest.findById(item.testId).select('testName standardMRP pretestPreparation').lean()
+                    instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions ?? pkg?.precaution ?? '')).trim(),
+                    isAvailable: isTickedVal,
+                    isTicked: isTickedVal,
+                    testNote: itemTestNote
+                };
+
+                if (matchIndex !== -1) finalTests[matchIndex] = updatedEntry;
+                else finalTests.push(updatedEntry);
+            } else if (reqTestId || (existingTest && existingTest.testId)) {
+                const lookupTestId = reqTestId || String(existingTest.testId);
+                const testDoc = mongoose.Types.ObjectId.isValid(lookupTestId)
+                    ? await LabTest.findById(lookupTestId).select('testName discountPrice amount precaution').lean()
+                    : null;
+                const masterTest = !testDoc && mongoose.Types.ObjectId.isValid(lookupTestId)
+                    ? await MasterLabTest.findById(lookupTestId).select('testName standardMRP pretestPreparation').lean()
                     : null;
 
-                const resolvedName = String(item.name || testDoc?.testName || masterTest?.testName || '').trim();
+                const resolvedName = reqName || existingTest?.name || testDoc?.testName || masterTest?.testName || '';
                 if (!resolvedName) continue;
 
                 const resolvedPrice = explicitPrice !== null
                     ? explicitPrice
-                    : Number(testDoc?.discountPrice ?? testDoc?.amount ?? masterTest?.standardMRP ?? 0);
+                    : (existingTest?.price !== undefined
+                        ? Number(existingTest.price)
+                        : Number(testDoc?.discountPrice ?? testDoc?.amount ?? masterTest?.standardMRP ?? 0));
 
-                formattedIncomingTests.push({
-                    _entryId: item._id && mongoose.Types.ObjectId.isValid(item._id) ? String(item._id) : null,
-                    testId: testDoc ? testDoc._id : null,
+                const updatedEntry = {
+                    ...(existingTest || {}),
+                    testId: testDoc ? testDoc._id : (existingTest?.testId || null),
                     packageId: null,
                     itemType: 'LabTest',
                     name: resolvedName,
                     price: resolvedPrice,
-                    instructions: String(item.instructions ?? testDoc?.precaution ?? masterTest?.pretestPreparation ?? '').trim()
-                });
+                    instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions ?? testDoc?.precaution ?? masterTest?.pretestPreparation ?? '')).trim(),
+                    isAvailable: isTickedVal,
+                    isTicked: isTickedVal,
+                    testNote: itemTestNote
+                };
+
+                if (matchIndex !== -1) finalTests[matchIndex] = updatedEntry;
+                else finalTests.push(updatedEntry);
             } else {
-                const resolvedName = String(item.name || item.testName || '').trim();
+                const resolvedName = reqName || existingTest?.name || '';
                 if (!resolvedName) continue;
 
                 const cleanItemType = ['LabTest', 'LabPackage', 'Manual'].includes(item.itemType)
                     ? item.itemType
-                    : 'Manual';
+                    : (existingTest?.itemType || 'Manual');
 
-                formattedIncomingTests.push({
-                    _entryId: item._id && mongoose.Types.ObjectId.isValid(item._id) ? String(item._id) : null,
-                    testId: null,
-                    packageId: null,
+                const resolvedPrice = explicitPrice !== null
+                    ? explicitPrice
+                    : (existingTest?.price !== undefined ? Number(existingTest.price) : 0);
+
+                const updatedEntry = {
+                    ...(existingTest || {}),
+                    testId: existingTest?.testId || null,
+                    packageId: existingTest?.packageId || null,
                     itemType: cleanItemType,
                     name: resolvedName,
-                    price: explicitPrice !== null ? explicitPrice : 0,
-                    instructions: String(item.instructions || '').trim()
-                });
+                    price: resolvedPrice,
+                    instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions || '')).trim(),
+                    isAvailable: isTickedVal,
+                    isTicked: isTickedVal,
+                    testNote: itemTestNote
+                };
+
+                if (matchIndex !== -1) finalTests[matchIndex] = updatedEntry;
+                else finalTests.push(updatedEntry);
             }
         }
 
-        if (formattedIncomingTests.length === 0) {
-            return res.status(400).json({
-                success: false,
-                message: 'No valid test entries found. Provide test name (or testId/packageId) and price.'
-            });
-        }
+        const tickedTests = finalTests.filter((t) => t.isTicked !== false && t.isAvailable !== false);
+        const untickedTests = finalTests.filter((t) => t.isTicked === false || t.isAvailable === false);
+        const totalLabAmount = computeLabTotalAmount(finalTests);
 
-        const currentReferral = appointment.clinicLabReferral || {};
-        const shouldReplace = body.replace === true || body.replace === 'true';
-
-        let finalTests = [];
-        if (shouldReplace) {
-            finalTests = formattedIncomingTests.map(({ _entryId, ...rest }) => rest);
-        } else {
-            // Upsert: updates existing test price/instructions if matched, appends new ones
-            finalTests = Array.isArray(currentReferral.tests)
-                ? currentReferral.tests.map((t) => (typeof t.toObject === 'function' ? t.toObject() : { ...t }))
-                : [];
-
-            for (const inc of formattedIncomingTests) {
-                const { _entryId, ...cleanInc } = inc;
-                const matchIndex = finalTests.findIndex((existing) => {
-                    if (_entryId && existing._id && String(existing._id) === _entryId) return true;
-                    if (cleanInc.testId && existing.testId && String(existing.testId) === String(cleanInc.testId)) return true;
-                    if (cleanInc.packageId && existing.packageId && String(existing.packageId) === String(cleanInc.packageId)) return true;
-                    return existing.name && cleanInc.name && existing.name.trim().toLowerCase() === cleanInc.name.trim().toLowerCase();
-                });
-
-                if (matchIndex !== -1) {
-                    finalTests[matchIndex] = {
-                        ...finalTests[matchIndex],
-                        testId: cleanInc.testId || finalTests[matchIndex].testId || null,
-                        packageId: cleanInc.packageId || finalTests[matchIndex].packageId || null,
-                        itemType: cleanInc.itemType || finalTests[matchIndex].itemType,
-                        name: cleanInc.name,
-                        price: cleanInc.price,
-                        instructions: cleanInc.instructions || finalTests[matchIndex].instructions || ''
-                    };
-                } else {
-                    finalTests.push(cleanInc);
-                }
-            }
-        }
+        const rawTopTestNote = body.testNote !== undefined ? body.testNote : (body.labNote !== undefined ? body.labNote : body.unavailableNote);
+        const resolvedTopTestNote = rawTopTestNote !== undefined
+            ? String(rawTopTestNote).trim()
+            : (currentReferral.testNote || '');
 
         const allowedPriorities = ['Routine', 'Urgent', 'Emergency'];
         const cleanPriority = body.priority && allowedPriorities.includes(body.priority)
@@ -413,7 +651,7 @@ const addOrUpdateClinicLabTests = async (req, res) => {
         if (body.status && allowedLabStatuses.includes(body.status)) {
             cleanStatus = body.status;
         } else if (!cleanStatus || ['None', 'Cancelled'].includes(cleanStatus)) {
-            cleanStatus = 'Sample-Collected';
+            cleanStatus = tickedTests.length > 0 ? 'Sample-Collected' : 'Sent';
         }
 
         const mergedNotes = body.notes !== undefined
@@ -422,17 +660,37 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 
         const now = new Date();
 
+        const allowedPayStatuses = ['Pending', 'Paid'];
+        const resolvedPaymentStatus =
+            body.paymentStatus && allowedPayStatuses.includes(body.paymentStatus)
+                ? body.paymentStatus
+                : (resolvedPaymentMode ? 'Paid' : (currentReferral.paymentStatus || 'Pending'));
+
+        const resolvedPaidAt =
+            resolvedPaymentStatus === 'Paid'
+                ? (currentReferral.paidAt || now)
+                : null;
+
         appointment.clinicLabReferral = {
             labId,
             tests: finalTests,
             notes: mergedNotes,
+            testNote: resolvedTopTestNote,
             priority: cleanPriority,
             status: cleanStatus,
+            acceptanceStatus: 'Accepted',
+            rejectionReason: '',
+            respondedAt: currentReferral.respondedAt || now,
+            sampleCollectedAt: currentReferral.sampleCollectedAt || null,
+            paymentMode: resolvedPaymentMode,
+            paymentNotemessage: resolvedPaymentNotemessage,
+            paymentStatus: resolvedPaymentStatus,
+            totalLabAmount,
+            paidAt: resolvedPaidAt,
             sentAt: currentReferral.sentAt || now,
             sentBy: currentReferral.sentBy || appointment.doctorId || null
         };
 
-        // Sync clinicalSummary.investigation & optional uploadedReports
         if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
         appointment.clinicalSummary.investigation = finalTests.map((t) => t.name).join(', ');
 
@@ -456,7 +714,6 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 
         await appointment.save();
 
-        const totalLabAmount = computeLabTotalAmount(appointment.clinicLabReferral.tests);
         const labDisplayName = clinicLab?.name || 'Clinic Lab';
 
         Promise.allSettled([
@@ -465,7 +722,7 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                     appointment.userId,
                     'user',
                     'Lab Tests Updated',
-                    `${labDisplayName} updated ${appointment.clinicLabReferral.tests.length} test(s) (Total: ₹${totalLabAmount}) on #${appointment.bookingId}.`,
+                    `${labDisplayName} confirmed ${tickedTests.length} of ${finalTests.length} test(s) (Total: ₹${totalLabAmount}) on #${appointment.bookingId}.`,
                     {
                         appointmentId: String(appointment._id),
                         bookingId: String(appointment.bookingId || ''),
@@ -478,7 +735,7 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                     appointment.doctorId,
                     'doctor',
                     'Lab Test Details Updated',
-                    `${labDisplayName} recorded ${appointment.clinicLabReferral.tests.length} lab test(s) for #${appointment.bookingId}.`,
+                    `${labDisplayName} marked ${tickedTests.length} available & ${untickedTests.length} unavailable test(s) for #${appointment.bookingId}.`,
                     {
                         appointmentId: String(appointment._id),
                         bookingId: String(appointment.bookingId || ''),
@@ -490,11 +747,19 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Lab tests & prices saved successfully for #${appointment.bookingId}.`,
+            message: `Lab tests availability, note, prices & payment details saved successfully for #${appointment.bookingId}.`,
             labBillingSummary: {
-                totalTestsCount: appointment.clinicLabReferral.tests.length,
+                totalTestsCount: finalTests.length,
+                availableTestsCount: tickedTests.length,
+                unavailableTestsCount: untickedTests.length,
                 totalLabAmount,
+                testNote: appointment.clinicLabReferral.testNote,
+                paymentMode: appointment.clinicLabReferral.paymentMode,
+                paymentStatus: appointment.clinicLabReferral.paymentStatus,
+                paymentNotemessage: appointment.clinicLabReferral.paymentNotemessage,
+                paidAt: appointment.clinicLabReferral.paidAt,
                 status: appointment.clinicLabReferral.status,
+                acceptanceStatus: appointment.clinicLabReferral.acceptanceStatus,
                 priority: appointment.clinicLabReferral.priority
             },
             data: {
@@ -511,9 +776,9 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 };
 
 // ==========================================
-// 3. UPDATE LAB STATUS & UPLOAD REPORTS
-// @route   PATCH /api/clinic/lab/doctor-referrals/:appointmentId/status
-// @access  Private (Clinic or Clinic Lab)
+// 4. UPDATE LAB STATUS & UPLOAD REPORTS
+// @route   PATCH /api/clinic/lab-panel/doctor-referrals/:appointmentId/status
+// @access  Private (clinic-lab)
 // ==========================================
 const updateClinicLabStatusAndReports = async (req, res) => {
     try {
@@ -608,17 +873,17 @@ const updateClinicLabStatusAndReports = async (req, res) => {
 };
 
 // ==========================================
-// 4. REMOVE A SINGLE LAB TEST ENTRY & RE-SYNC
-// @route   DELETE /api/clinic/lab/doctor-referrals/:appointmentId/tests/:testEntryId
-// @access  Private (Clinic or Clinic Lab)
+// 5. TICK / UNTICK SINGLE LAB TEST AVAILABILITY + TEST NOTE (NO DELETE)
+// @route   PATCH /api/clinic/lab-panel/doctor-referrals/:appointmentId/tests/:testEntryId/availability
+// @access  Private (clinic-lab)
 // ==========================================
-const removeClinicLabAppointmentTest = async (req, res) => {
+const toggleClinicLabTestAvailability = async (req, res) => {
     try {
         const { clinicId, labId } = await resolveLabContext(req.user);
         if (!clinicId || !labId) {
             return res.status(403).json({
                 success: false,
-                message: 'Access Denied: Only an active Clinic Lab can modify lab tests.'
+                message: 'Access Denied: Only an active Clinic Lab can update test availability.'
             });
         }
 
@@ -632,7 +897,10 @@ const removeClinicLabAppointmentTest = async (req, res) => {
             });
         }
 
-        const appointment = await Appointment.findOne({ $and: [idQuery, { clinicId }] });
+        const appointment = await Appointment.findOne({ $and: [idQuery, { clinicId }] })
+            .select('_id clinicLabReferral')
+            .lean();
+
         if (!appointment) {
             return res.status(404).json({
                 success: false,
@@ -640,49 +908,279 @@ const removeClinicLabAppointmentTest = async (req, res) => {
             });
         }
 
-        const existingTests = appointment.clinicLabReferral?.tests || [];
-        const filteredTests = existingTests.filter(
+        const existingReferral = appointment.clinicLabReferral || {};
+        const tests = Array.isArray(existingReferral.tests) ? existingReferral.tests : [];
+
+        const matchIndex = tests.findIndex(
             (t) =>
-                String(t._id) !== targetTestId &&
-                String(t.testId) !== targetTestId &&
-                String(t.packageId) !== targetTestId
+                (t?._id && String(t._id) === targetTestId) ||
+                (t?.testId && String(t.testId) === targetTestId) ||
+                (t?.packageId && String(t.packageId) === targetTestId)
         );
 
-        if (filteredTests.length === existingTests.length) {
+        if (matchIndex === -1) {
             return res.status(404).json({
                 success: false,
                 message: 'Lab test entry not found on this appointment.'
             });
         }
 
-        appointment.clinicLabReferral.tests = filteredTests;
-        if (filteredTests.length === 0) {
-            appointment.clinicLabReferral.status = 'None';
-        }
-        if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
-        appointment.clinicalSummary.investigation = filteredTests.map((t) => t.name).join(', ');
+        const targetItem = tests[matchIndex];
+        const body = req.body || {};
 
-        await appointment.save();
+        // Self-contained Tick / Untick Boolean Resolver
+        const rawTick =
+            body.isTicked !== undefined
+                ? body.isTicked
+                : (body.isAvailable !== undefined
+                    ? body.isAvailable
+                    : (body.isSelected !== undefined ? body.isSelected : body.ticked));
+
+        let nextTickState;
+        if (rawTick === undefined || rawTick === null) {
+            nextTickState = !(targetItem.isTicked !== false && targetItem.isAvailable !== false);
+        } else if (typeof rawTick === 'boolean') {
+            nextTickState = rawTick;
+        } else if (typeof rawTick === 'string') {
+            const norm = rawTick.trim().toLowerCase();
+            nextTickState = norm === 'true' || norm === '1';
+        } else {
+            nextTickState = Boolean(rawTick);
+        }
+
+        let updatedPrice = Number(targetItem.price) || 0;
+        if (body.price !== undefined && body.price !== null && String(body.price).trim() !== '') {
+            const p = Number(body.price);
+            if (Number.isNaN(p) || p < 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Invalid price. Price must be 0 or greater.'
+                });
+            }
+            updatedPrice = p;
+        }
+
+        const updatedTests = tests.map((t, idx) => {
+            if (idx !== matchIndex) return t;
+            return {
+                ...t,
+                isTicked: nextTickState,
+                isAvailable: nextTickState,
+                price: updatedPrice,
+                testNote: body.testNote !== undefined ? String(body.testNote).trim() : (t.testNote || '')
+            };
+        });
+
+        const totalLabAmount = updatedTests.reduce((sum, t) => {
+            const isTicked = t?.isTicked !== false && t?.isAvailable !== false;
+            return isTicked ? sum + (Number(t?.price) || 0) : sum;
+        }, 0);
+
+        const updatedOverallTestNote =
+            body.overallTestNote !== undefined
+                ? String(body.overallTestNote).trim()
+                : (existingReferral.testNote || '');
+
+        const updatedAppt = await Appointment.findOneAndUpdate(
+            { _id: appointment._id },
+            {
+                $set: {
+                    'clinicLabReferral.labId': labId,
+                    'clinicLabReferral.tests': updatedTests,
+                    'clinicLabReferral.totalLabAmount': totalLabAmount,
+                    'clinicLabReferral.testNote': updatedOverallTestNote
+                }
+            },
+            { new: true }
+        )
+            .select('clinicLabReferral')
+            .lean();
+
+        const savedReferral = updatedAppt?.clinicLabReferral || {};
+        const savedTests = Array.isArray(savedReferral.tests) ? savedReferral.tests : updatedTests;
+        const tickedCount = savedTests.filter((t) => t.isTicked !== false && t.isAvailable !== false).length;
 
         return res.status(200).json({
             success: true,
-            message: 'Lab test removed and appointment synced.',
+            message: `${targetItem.name} marked as ${nextTickState ? 'Available (Ticked)' : 'Not Available (Unticked)'}.`,
             labBillingSummary: {
-                totalTestsCount: filteredTests.length,
-                totalLabAmount: computeLabTotalAmount(filteredTests),
-                status: appointment.clinicLabReferral.status
+                totalTestsCount: savedTests.length,
+                availableTestsCount: tickedCount,
+                unavailableTestsCount: savedTests.length - tickedCount,
+                totalLabAmount,
+                testNote: savedReferral.testNote || '',
+                status: savedReferral.status || 'Sent'
             },
-            data: appointment.clinicLabReferral
+            data: savedReferral
         });
     } catch (error) {
-        console.error('Remove Clinic Lab Appointment Test Error:', error);
+        console.error('Toggle Clinic Lab Test Availability Error:', error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
 
+// ==========================================
+// 6. CHANGE LAB STATUS TO 'Sample-Collected' (Or Revert to 'Sent')
+// @route   PATCH /api/clinic/lab-panel/doctor-referrals/:appointmentId/sample-collected
+// @access  Private (clinic-lab)
+// ==========================================
+const markClinicLabSampleCollected = async (req, res) => {
+    try {
+        const { clinicId, labId, clinicLab } = await resolveLabContext(req.user);
+        if (!clinicId || !labId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Access Denied: Only an active Clinic Lab can update sample collection status.'
+            });
+        }
+
+        const idQuery = buildIdQuery(
+            req.params.appointmentId || req.params.id || req.body?.appointmentId || req.body?.bookingId
+        );
+        if (!idQuery) {
+            return res.status(400).json({
+                success: false,
+                message: 'Valid appointmentId or bookingId is required.'
+            });
+        }
+
+        const appointment = await Appointment.findOne({ $and: [idQuery, { clinicId }] });
+        if (!appointment) {
+            return res.status(404).json({
+                success: false,
+                message: 'Appointment not found or does not belong to your clinic.'
+            });
+        }
+
+        const blockedAppointmentStatuses = [
+            'Cancelled-By-User',
+            'Cancelled-By-Doctor',
+            'Cancelled-By-Clinic',
+            'No-Show'
+        ];
+        if (blockedAppointmentStatuses.includes(appointment.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot update sample status because appointment is '${appointment.status}'.`
+            });
+        }
+
+        const currentReferral = appointment.clinicLabReferral;
+        if (!currentReferral || currentReferral.status === 'None') {
+            return res.status(400).json({
+                success: false,
+                message: 'No lab referral request found on this appointment.'
+            });
+        }
+
+        if (currentReferral.acceptanceStatus === 'Rejected' || currentReferral.status === 'Cancelled') {
+            return res.status(400).json({
+                success: false,
+                message: 'Cannot mark Sample-Collected because this lab request was Rejected/Cancelled.'
+            });
+        }
+
+        if (currentReferral.status === 'Report-Ready') {
+            return res.status(400).json({
+                success: false,
+                message: "Cannot change to 'Sample-Collected' because lab report is already 'Report-Ready'."
+            });
+        }
+
+        const { isSampleCollected = true, status, notes } = req.body || {};
+        const markCollected =
+            status !== undefined
+                ? String(status).trim() !== 'Sent'
+                : (isSampleCollected === true || isSampleCollected === 'true');
+
+        const nextStatus = markCollected ? 'Sample-Collected' : 'Sent';
+
+        if (currentReferral.status === nextStatus && notes === undefined) {
+            return res.status(400).json({
+                success: false,
+                message: `Lab status is already '${nextStatus}'.`
+            });
+        }
+
+        const now = new Date();
+        appointment.clinicLabReferral.labId = labId;
+        appointment.clinicLabReferral.status = nextStatus;
+
+        if (nextStatus === 'Sample-Collected') {
+            appointment.clinicLabReferral.acceptanceStatus = 'Accepted';
+            appointment.clinicLabReferral.rejectionReason = '';
+            appointment.clinicLabReferral.respondedAt = currentReferral.respondedAt || now;
+            appointment.clinicLabReferral.sampleCollectedAt = now;
+        } else {
+            appointment.clinicLabReferral.sampleCollectedAt = null;
+        }
+
+        if (notes !== undefined) {
+            appointment.clinicLabReferral.notes = String(notes).trim();
+        }
+
+        await appointment.save();
+
+        const labDisplayName = clinicLab?.name || 'Clinic Lab';
+        const notifyDoctorId = appointment.clinicLabReferral.sentBy || appointment.doctorId;
+
+        if (nextStatus === 'Sample-Collected') {
+            Promise.allSettled([
+                appointment.userId
+                    ? sendPushNotification(
+                        appointment.userId,
+                        'user',
+                        'Lab Sample Collected',
+                        `${labDisplayName} has collected your sample for appointment #${appointment.bookingId}.`,
+                        {
+                            appointmentId: String(appointment._id),
+                            bookingId: String(appointment.bookingId || ''),
+                            status: 'Sample-Collected',
+                            type: 'CLINIC_LAB_SAMPLE_COLLECTED'
+                        }
+                    )
+                    : Promise.resolve(),
+                notifyDoctorId
+                    ? sendPushNotification(
+                        notifyDoctorId,
+                        'doctor',
+                        'Patient Sample Collected',
+                        `${labDisplayName} collected lab sample for patient #${appointment.bookingId}.`,
+                        {
+                            appointmentId: String(appointment._id),
+                            bookingId: String(appointment.bookingId || ''),
+                            status: 'Sample-Collected',
+                            type: 'CLINIC_LAB_SAMPLE_COLLECTED'
+                        }
+                    )
+                    : Promise.resolve()
+            ]).catch(() => {});
+        }
+
+        return res.status(200).json({
+            success: true,
+            status: appointment.clinicLabReferral.status,
+            isSampleCollected: appointment.clinicLabReferral.status === 'Sample-Collected',
+            sampleCollectedAt: appointment.clinicLabReferral.sampleCollectedAt || null,
+            message: appointment.clinicLabReferral.status === 'Sample-Collected'
+                ? `Sample marked as 'Sample-Collected' for #${appointment.bookingId}.`
+                : `Lab status reverted to 'Sent' for #${appointment.bookingId}.`,
+            data: {
+                appointmentId: appointment._id,
+                bookingId: appointment.bookingId,
+                clinicLabReferral: appointment.clinicLabReferral
+            }
+        });
+    } catch (error) {
+        console.error('Mark Clinic Lab Sample Collected Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = {
     getClinicLabTestsCatalog,
+    respondToClinicLabReferral,
     addOrUpdateClinicLabTests,
     updateClinicLabStatusAndReports,
-    removeClinicLabAppointmentTest
+    markClinicLabSampleCollected,
+    toggleClinicLabTestAvailability
 };

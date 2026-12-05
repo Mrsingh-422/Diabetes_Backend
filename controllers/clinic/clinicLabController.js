@@ -601,14 +601,15 @@ const updateClinicLabTimings = async (req, res) => {
 };
 
 // ==========================================
-// 9. GET ALL DOCTOR-REFERRED LAB TEST REQUESTS (Read-Only for Clinic Lab)
-// @route   GET /api/clinic/lab/doctor-referrals?priority=Urgent&search=...
+// 9. GET ALL DOCTOR-REFERRED LAB TEST REQUESTS
+// @route   GET /api/clinic/lab/doctor-referrals?priority=Urgent&status=...&acceptanceStatus=...&search=...&page=1&limit=20
 // @access  Private (Clinic or Clinic Lab)
 // ==========================================
 const getClinicLabDoctorReferrals = async (req, res) => {
     try {
-        const userRole = (req.user.role || '').toLowerCase();
-        const { priority, status, search, page = 1, limit = 20 } = req.query;
+        const modelName = req.user?.constructor?.modelName || '';
+        const userRole = (req.user?.role || '').toLowerCase();
+        const { priority, status, acceptanceStatus, search, page = 1, limit = 20 } = req.query;
 
         const pageNum = Math.max(1, parseInt(page, 10) || 1);
         const limitNum = Math.max(1, parseInt(limit, 10) || 20);
@@ -617,7 +618,7 @@ const getClinicLabDoctorReferrals = async (req, res) => {
         let clinicId = null;
         let labId = null;
 
-        if (userRole === 'clinic') {
+        if (modelName === 'Clinic' || userRole === 'clinic') {
             clinicId = req.user.id;
             const clinicLab = await Lab.findOne({ clinicId, isClinic: true }).select('_id').lean();
             labId = clinicLab?._id || null;
@@ -626,9 +627,33 @@ const getClinicLabDoctorReferrals = async (req, res) => {
             clinicId = req.user.clinicId || null;
         }
 
-        const andConditions = [
-            { 'clinicLabReferral.status': { $in: ['Sent', 'Sample-Collected', 'Report-Ready'] } }
-        ];
+        const andConditions = [];
+
+        const cleanStatus = status ? String(status).trim() : '';
+        const cleanAcceptanceStatus = acceptanceStatus ? String(acceptanceStatus).trim() : '';
+
+        if (cleanStatus) {
+            andConditions.push({ 'clinicLabReferral.status': cleanStatus });
+        } else if (cleanAcceptanceStatus.toLowerCase() === 'rejected') {
+            andConditions.push({ 'clinicLabReferral.status': 'Cancelled' });
+        } else {
+            andConditions.push({
+                'clinicLabReferral.status': { $in: ['Sent', 'Sample-Collected', 'Report-Ready'] }
+            });
+        }
+
+        if (cleanAcceptanceStatus) {
+            if (cleanAcceptanceStatus.toLowerCase() === 'pending') {
+                andConditions.push({
+                    $or: [
+                        { 'clinicLabReferral.acceptanceStatus': 'Pending' },
+                        { 'clinicLabReferral.acceptanceStatus': { $exists: false } }
+                    ]
+                });
+            } else {
+                andConditions.push({ 'clinicLabReferral.acceptanceStatus': cleanAcceptanceStatus });
+            }
+        }
 
         if (clinicId) {
             andConditions.push({ clinicId });
@@ -645,9 +670,7 @@ const getClinicLabDoctorReferrals = async (req, res) => {
         if (priority && String(priority).trim() !== '') {
             andConditions.push({ 'clinicLabReferral.priority': String(priority).trim() });
         }
-        if (status && String(status).trim() !== '') {
-            andConditions.push({ 'clinicLabReferral.status': String(status).trim() });
-        }
+
         if (search && String(search).trim() !== '') {
             const regex = new RegExp(String(search).trim(), 'i');
             andConditions.push({
@@ -665,11 +688,11 @@ const getClinicLabDoctorReferrals = async (req, res) => {
         const [totalDocs, appointments] = await Promise.all([
             Appointment.countDocuments(query),
             Appointment.find(query)
-                .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients userId doctorId clinicLabReferral')
+                .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients userId doctorId clinicLabReferral createdAt')
                 .populate('userId', 'name phone email gender age')
                 .populate('doctorId', 'name speciality cabinNumber profileImage')
                 .populate('clinicLabReferral.sentBy', 'name speciality cabinNumber')
-                .sort({ 'clinicLabReferral.sentAt': -1 })
+                .sort({ 'clinicLabReferral.sentAt': -1, createdAt: -1 })
                 .skip(skip)
                 .limit(limitNum)
                 .lean()
@@ -677,24 +700,60 @@ const getClinicLabDoctorReferrals = async (req, res) => {
 
         const data = appointments.map((appt) => {
             const primaryPatient = appt.patients?.[0] || {};
-            const isSelf = Boolean(primaryPatient.isMainUser) || (primaryPatient.relation || '').toLowerCase() === 'self' || (primaryPatient.patientName || '').toLowerCase().includes('myself');
+            const isSelf =
+                Boolean(primaryPatient.isMainUser) ||
+                (primaryPatient.relation || '').toLowerCase() === 'self' ||
+                (primaryPatient.patientName || '').toLowerCase().includes('myself');
+
+            const rawTests = Array.isArray(appt.clinicLabReferral?.tests)
+                ? appt.clinicLabReferral.tests
+                : [];
+
+            const normalizedTests = rawTests.map((t) => ({
+                ...t,
+                isAvailable: t.isAvailable !== false,
+                isTicked: t.isTicked !== false && t.isAvailable !== false,
+                testNote: t.testNote || ''
+            }));
+
+            const tickedTests = normalizedTests.filter((t) => t.isTicked);
+            const computedTotal = tickedTests.reduce((sum, t) => sum + (Number(t?.price) || 0), 0);
+            const finalTotalLabAmount =
+                appt.clinicLabReferral?.totalLabAmount !== undefined &&
+                appt.clinicLabReferral?.totalLabAmount !== null &&
+                (tickedTests.length === 0 || Number(appt.clinicLabReferral.totalLabAmount) > 0)
+                    ? Number(appt.clinicLabReferral.totalLabAmount)
+                    : computedTotal;
 
             return {
                 appointmentId: appt._id,
                 bookingId: appt.bookingId,
                 bookingType: appt.bookingType,
-                formattedToken: appt.formattedToken || "",
+                formattedToken: appt.formattedToken || '',
                 patient: {
                     name: isSelf ? (appt.userId?.name || primaryPatient.patientName) : primaryPatient.patientName,
                     age: primaryPatient.patientAge || appt.userId?.age || null,
                     gender: primaryPatient.gender || appt.userId?.gender || null,
-                    phone: appt.userId?.phone || ""
+                    phone: appt.userId?.phone || ''
                 },
                 referredByDoctor: appt.clinicLabReferral?.sentBy || appt.doctorId || null,
                 priority: appt.clinicLabReferral?.priority || 'Routine',
                 status: appt.clinicLabReferral?.status || 'Sent',
-                notes: appt.clinicLabReferral?.notes || "",
-                tests: appt.clinicLabReferral?.tests || [],
+                acceptanceStatus: appt.clinicLabReferral?.acceptanceStatus || 'Pending',
+                rejectionReason: appt.clinicLabReferral?.rejectionReason || '',
+                respondedAt: appt.clinicLabReferral?.respondedAt || null,
+                sampleCollectedAt: appt.clinicLabReferral?.sampleCollectedAt || null,
+                notes: appt.clinicLabReferral?.notes || '',
+                testNote: appt.clinicLabReferral?.testNote || '',
+                totalTestsCount: normalizedTests.length,
+                availableTestsCount: tickedTests.length,
+                unavailableTestsCount: normalizedTests.length - tickedTests.length,
+                totalLabAmount: finalTotalLabAmount,
+                paymentMode: appt.clinicLabReferral?.paymentMode || '',
+                paymentNotemessage: appt.clinicLabReferral?.paymentNotemessage || '',
+                paymentStatus: appt.clinicLabReferral?.paymentStatus || 'Pending',
+                paidAt: appt.clinicLabReferral?.paidAt || null,
+                tests: normalizedTests,
                 sentAt: appt.clinicLabReferral?.sentAt || appt.createdAt
             };
         });
@@ -708,7 +767,7 @@ const getClinicLabDoctorReferrals = async (req, res) => {
             data
         });
     } catch (error) {
-        console.error("Get Clinic Lab Doctor Referrals Error:", error);
+        console.error('Get Clinic Lab Doctor Referrals Error:', error);
         return res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -720,14 +779,17 @@ const getClinicLabDoctorReferrals = async (req, res) => {
 // ==========================================
 const getClinicLabDoctorReferralById = async (req, res) => {
     try {
-        const userRole = (req.user.role || '').toLowerCase();
+        const modelName = req.user?.constructor?.modelName || '';
+        const userRole = (req.user?.role || '').toLowerCase();
         const { appointmentId } = req.params;
 
         const idQuery = mongoose.Types.ObjectId.isValid(appointmentId)
             ? { $or: [{ _id: appointmentId }, { bookingId: appointmentId }] }
             : { bookingId: appointmentId };
 
-        let clinicId = userRole === 'clinic' ? req.user.id : (req.user.clinicId || null);
+        let clinicId = (modelName === 'Clinic' || userRole === 'clinic')
+            ? req.user.id
+            : (req.user.clinicId || null);
 
         const appointment = await Appointment.findOne({
             $and: [
@@ -749,9 +811,52 @@ const getClinicLabDoctorReferralById = async (req, res) => {
             });
         }
 
+        const tests = Array.isArray(appointment.clinicLabReferral?.tests)
+            ? appointment.clinicLabReferral.tests
+            : [];
+
+        const computedTotalLabAmount = tests.reduce(
+            (sum, t) => sum + (Number(t?.price) || 0),
+            0
+        );
+
+        const finalTotalLabAmount = Number(appointment.clinicLabReferral?.totalLabAmount) > 0
+            ? Number(appointment.clinicLabReferral.totalLabAmount)
+            : computedTotalLabAmount;
+
+        const normalizedLabReferral = {
+            ...(appointment.clinicLabReferral || {}),
+            tests,
+            acceptanceStatus: appointment.clinicLabReferral?.acceptanceStatus || 'Pending',
+            rejectionReason: appointment.clinicLabReferral?.rejectionReason || '',
+            respondedAt: appointment.clinicLabReferral?.respondedAt || null,
+            sampleCollectedAt: appointment.clinicLabReferral?.sampleCollectedAt || null,
+            paymentMode: appointment.clinicLabReferral?.paymentMode || '',
+            paymentNotemessage: appointment.clinicLabReferral?.paymentNotemessage || '',
+            paymentStatus: appointment.clinicLabReferral?.paymentStatus || 'Pending',
+            totalLabAmount: finalTotalLabAmount,
+            paidAt: appointment.clinicLabReferral?.paidAt || null
+        };
+
         return res.status(200).json({
             success: true,
-            data: appointment
+            data: {
+                ...appointment,
+                clinicLabReferral: normalizedLabReferral,
+                labBillingSummary: {
+                    totalTestsCount: tests.length,
+                    totalLabAmount: finalTotalLabAmount,
+                    paymentMode: normalizedLabReferral.paymentMode,
+                    paymentNotemessage: normalizedLabReferral.paymentNotemessage,
+                    paymentStatus: normalizedLabReferral.paymentStatus,
+                    paidAt: normalizedLabReferral.paidAt,
+                    status: normalizedLabReferral.status || 'None',
+                    acceptanceStatus: normalizedLabReferral.acceptanceStatus,
+                    rejectionReason: normalizedLabReferral.rejectionReason,
+                    sampleCollectedAt: normalizedLabReferral.sampleCollectedAt,
+                    priority: normalizedLabReferral.priority || 'Routine'
+                }
+            }
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });

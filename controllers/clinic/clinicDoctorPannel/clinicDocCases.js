@@ -2253,6 +2253,206 @@ const completeClinicIpdCaseByDoctor = async (req, res) => {
     }
 };
 
+// ==========================================
+// 16. CLINIC DOCTOR GETS ONLY BEDSIDE APPOINTMENTS (OPD + IPD + EMERGENCY)
+// @route   GET /api/clinic/doctor-panel/bedside/appointments
+// @access  Private (Clinic Doctor)
+// ==========================================
+const getClinicDoctorBedsideCasesList = async (req, res) => {
+    try {
+        const doctorId = req.user.id;
+        const clinicId = req.user.clinicId || null;
+        const { category, bookingType, status, bedsideStatus, date, search, page = 1, limit = 20 } = req.query;
+
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.max(1, parseInt(limit, 10) || 20);
+        const skip = (pageNum - 1) * limitNum;
+
+        const doctorObjId = new mongoose.Types.ObjectId(doctorId);
+
+        const andConditions = [
+            { doctorId: { $ne: doctorObjId } }
+        ];
+
+        if (clinicId) {
+            andConditions.push({ clinicId });
+        }
+
+        // Only cases where logged-in doctor is in bedsideCareTeam
+        if (bedsideStatus && String(bedsideStatus).trim() !== '') {
+            andConditions.push({
+                bedsideCareTeam: {
+                    $elemMatch: {
+                        doctorId: doctorObjId,
+                        status: String(bedsideStatus).trim()
+                    }
+                }
+            });
+        } else {
+            andConditions.push({
+                'bedsideCareTeam.doctorId': doctorObjId
+            });
+        }
+
+        // Optional Category / BookingType Filter (OPD / IPD / EMERGENCY)
+        const catFilter = String(category || bookingType || '').trim().toUpperCase();
+        if (catFilter === 'OPD' || catFilter === 'APPOINTMENT') {
+            andConditions.push({ bookingType: 'Appointment' });
+        } else if (catFilter === 'IPD' || catFilter === 'ADMISSION') {
+            andConditions.push({ bookingType: 'Admission' });
+        } else if (catFilter === 'EMERGENCY') {
+            andConditions.push({
+                $or: [
+                    { bookingType: 'Emergency' },
+                    { triageLevel: 'Emergency' }
+                ]
+            });
+        }
+
+        // Optional Appointment Status Filter
+        if (status && String(status).trim() !== '') {
+            const cleanStatus = String(status).trim();
+            if (cleanStatus.toLowerCase() === 'active') {
+                andConditions.push({
+                    status: { $in: ['Pending', 'Clinic-Pending', 'Confirmed', 'In-Progress', 'Discharge-Pending', 'Rescheduled'] }
+                });
+            } else if (cleanStatus.toLowerCase() === 'history') {
+                andConditions.push({
+                    status: { $in: ['Completed', 'Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'] }
+                });
+            } else {
+                andConditions.push({ status: cleanStatus });
+            }
+        }
+
+        // Optional Date Filter
+        if (date && date !== 'all' && String(date).trim() !== '') {
+            const targetMoment = String(date).toLowerCase() === 'today' ? moment() : moment(date);
+            if (!targetMoment.isValid()) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid date format. Please use YYYY-MM-DD or 'today'."
+                });
+            }
+            const dayStart = targetMoment.clone().startOf('day').toDate();
+            const dayEnd = targetMoment.clone().endOf('day').toDate();
+
+            andConditions.push({
+                $or: [
+                    { appointmentDate: { $gte: dayStart, $lte: dayEnd } },
+                    {
+                        bookingType: { $in: ['Admission', 'Emergency'] },
+                        startDate: { $lte: dayEnd },
+                        endDate: { $gte: dayStart }
+                    }
+                ]
+            });
+        }
+
+        // Optional Search Filter
+        if (search && String(search).trim() !== '') {
+            const regex = new RegExp(String(search).trim(), 'i');
+            andConditions.push({
+                $or: [
+                    { bookingId: regex },
+                    { "patients.patientName": regex },
+                    { "address.name": regex },
+                    { "address.phone": regex },
+                    { wardName: regex },
+                    { bedNumber: regex },
+                    { bookingReason: regex }
+                ]
+            });
+        }
+
+        const query = { $and: andConditions };
+
+        const [totalDocs, docs] = await Promise.all([
+            Appointment.countDocuments(query),
+            Appointment.find(query)
+                .select('_id bookingId bookingType consultationType status doctorAcceptanceStatus triageLevel bookingReason isDoctorSelectedAlready isReferredCase referralRecordId appointmentDate appointmentTime startDate endDate stayDuration wardName bedNumber totalAmount paymentStatus userId doctorId bedsideCareTeam patients address createdAt')
+                .populate('userId', 'name phone profilePic gender dob age familyMember')
+                .populate('doctorId', 'name speciality cabinNumber profileImage')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limitNum)
+                .lean()
+        ]);
+
+        const data = docs.map((appt) => {
+            const patientProfile = resolvePatientProfile(appt);
+            const myBedsideEntry = Array.isArray(appt.bedsideCareTeam)
+                ? appt.bedsideCareTeam.find((m) => m.doctorId && String(m.doctorId) === String(doctorId))
+                : null;
+
+            let categoryTag = 'OPD';
+            if (appt.bookingType === 'Emergency' || appt.triageLevel === 'Emergency') {
+                categoryTag = 'EMERGENCY';
+            } else if (appt.bookingType === 'Admission') {
+                categoryTag = 'IPD';
+            }
+
+            const isClosed = ['Completed', 'Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'].includes(appt.status);
+
+            return {
+                _id: appt._id,
+                bookingId: appt.bookingId,
+                categoryTag,
+                bookingType: appt.bookingType,
+                status: appt.status,
+                doctorAcceptanceStatus: appt.doctorAcceptanceStatus || 'Pending',
+                isDoctorSelectedAlready: Boolean(appt.isDoctorSelectedAlready),
+                isReferredCase: Boolean(appt.isReferredCase || appt.referralRecordId),
+                canRespondToAssignment: Boolean(myBedsideEntry && myBedsideEntry.status === 'Pending' && !isClosed),
+                isBedsideCase: true,
+                bedsideDetails: myBedsideEntry ? {
+                    roleType: myBedsideEntry.roleType || 'Secondary-Doctor',
+                    status: myBedsideEntry.status,
+                    priority: myBedsideEntry.priority,
+                    requestReason: myBedsideEntry.requestReason,
+                    patientConditionAtRequest: myBedsideEntry.patientConditionAtRequest,
+                    requestedAt: myBedsideEntry.requestedAt,
+                    respondedAt: myBedsideEntry.respondedAt,
+                    canRespond: myBedsideEntry.status === 'Pending' && !isClosed
+                } : null,
+                primaryDoctor: appt.doctorId || null,
+                patient: {
+                    name: patientProfile.patientName,
+                    age: patientProfile.age,
+                    gender: patientProfile.gender,
+                    phone: patientProfile.phone,
+                    profilePic: patientProfile.profilePic
+                },
+                reasonForVisit: patientProfile.reasonForVisit,
+                paymentStatus: appt.paymentStatus || 'Pending',
+                totalAmount: appt.totalAmount || 0,
+                createdAt: appt.createdAt,
+                consultationType: appt.consultationType || null,
+                appointmentDate: appt.appointmentDate ? moment(appt.appointmentDate).format('YYYY-MM-DD') : null,
+                appointmentTime: appt.appointmentTime || null,
+                wardName: appt.wardName || null,
+                bedNumber: appt.bedNumber || null,
+                stayDuration: appt.stayDuration || 0,
+                startDate: appt.startDate ? moment(appt.startDate).format('YYYY-MM-DD') : null,
+                endDate: appt.endDate ? moment(appt.endDate).format('YYYY-MM-DD') : null
+            };
+        });
+
+        return res.status(200).json({
+            success: true,
+            category: 'BEDSIDE',
+            totalDocs,
+            totalPages: Math.ceil(totalDocs / limitNum) || 1,
+            currentPage: pageNum,
+            limit: limitNum,
+            count: data.length,
+            data
+        });
+    } catch (error) {
+        console.error("Get Clinic Doctor Bedside Cases List Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = {
     getClinicDoctorOpdList,
     getClinicDoctorOpdById,
@@ -2268,5 +2468,6 @@ module.exports = {
     getClinicDoctorReferredCaseById,
     transferClinicIpdPatient,
     respondToClinicIpdTransfer,
-    completeClinicIpdCaseByDoctor
+    completeClinicIpdCaseByDoctor,
+    getClinicDoctorBedsideCasesList
 };

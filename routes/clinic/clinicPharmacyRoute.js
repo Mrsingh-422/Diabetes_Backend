@@ -2,7 +2,9 @@
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../../middleware/authMiddleware');
-const { pharmacyDocUploads } = require('../../middleware/multer'); // 👈 Same pharmacy multer used
+const { pharmacyDocUploads } = require('../../middleware/multer'); 
+const { doctorReportUploads } = require('../../middleware/multer'); 
+
 
 const {
     addClinicPharmacy,
@@ -14,7 +16,12 @@ const {
     getClinicPharmacyTimings,
     updateClinicPharmacyTimings,
     getClinicPharmacyDoctorReferrals,
-    getClinicPharmacyDoctorReferralById
+    getClinicPharmacyDoctorReferralById,
+    getClinicPharmacyMedicinesCatalog,
+    respondToClinicPharmacyReferral,
+    addOrUpdateClinicPharmacyMedicines,
+    updateClinicPharmacyStatusAndBill,
+    toggleClinicPharmacyMedicineAvailability
 } = require('../../controllers/clinic/clinicPharmacyController');
 
 // Base Route: /api/clinic/pharmacy
@@ -41,7 +48,19 @@ router.get('/timings', protect('clinic'), getClinicPharmacyTimings);
 router.put('/timings/update', protect('clinic'), updateClinicPharmacyTimings);
 
 // Direct Read-Only Doctor Pharmacy Medicine Requests (No Accept/Reject)
-router.get('/doctor-referrals', protect(['clinic', 'clinic-pharmacy',]), getClinicPharmacyDoctorReferrals);
-router.get('/doctor-referrals/:appointmentId', protect(['clinic', 'clinic-pharmacy',]), getClinicPharmacyDoctorReferralById);
+router.get('/doctor-referrals', protect(['clinic-pharmacy', 'clinic']), getClinicPharmacyDoctorReferrals);
+router.get('/doctor-referrals/:appointmentId', protect(['clinic-pharmacy', 'clinic']), getClinicPharmacyDoctorReferralById);
+
+// New Clinic-Pharmacy 5-API Flow (Only clinic-pharmacy role access)
+router.get('/medicines-catalog', protect('clinic-pharmacy'), getClinicPharmacyMedicinesCatalog);
+router.patch('/doctor-referrals/:appointmentId/respond', protect('clinic-pharmacy'), respondToClinicPharmacyReferral);
+
+router.post('/doctor-referrals/:appointmentId/medicines', protect('clinic-pharmacy'), doctorReportUploads, addOrUpdateClinicPharmacyMedicines);
+
+router.patch('/doctor-referrals/:appointmentId/medicines/:medicineEntryId/availability', protect('clinic-pharmacy'), toggleClinicPharmacyMedicineAvailability);
+
+router.patch('/doctor-referrals/:appointmentId/status', protect('clinic-pharmacy'), doctorReportUploads, updateClinicPharmacyStatusAndBill);
+
+
 
 module.exports = router;
