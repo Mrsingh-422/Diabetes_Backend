@@ -599,17 +599,16 @@ const updateClinicLabTimings = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 9. GET ALL DOCTOR-REFERRED LAB TEST REQUESTS
-// @route   GET /api/clinic/lab/doctor-referrals?priority=Urgent&status=...&acceptanceStatus=...&search=...&page=1&limit=20
+// @route   GET /api/clinic/lab/doctor-referrals?priority=Urgent&status=...&acceptanceStatus=...&collectionType=...&search=...&page=1&limit=20
 // @access  Private (Clinic or Clinic Lab)
 // ==========================================
 const getClinicLabDoctorReferrals = async (req, res) => {
     try {
         const modelName = req.user?.constructor?.modelName || '';
         const userRole = (req.user?.role || '').toLowerCase();
-        const { priority, status, acceptanceStatus, search, page = 1, limit = 20 } = req.query;
+        const { priority, status, acceptanceStatus, collectionType, search, page = 1, limit = 20 } = req.query;
 
         const pageNum = Math.max(1, parseInt(page, 10) || 1);
         const limitNum = Math.max(1, parseInt(limit, 10) || 20);
@@ -638,7 +637,7 @@ const getClinicLabDoctorReferrals = async (req, res) => {
             andConditions.push({ 'clinicLabReferral.status': 'Cancelled' });
         } else {
             andConditions.push({
-                'clinicLabReferral.status': { $in: ['Sent', 'Sample-Collected', 'Report-Ready'] }
+                'clinicLabReferral.status': { $in: ['Sent', 'Scheduled', 'Sample-Collected', 'Report-Ready'] }
             });
         }
 
@@ -653,6 +652,10 @@ const getClinicLabDoctorReferrals = async (req, res) => {
             } else {
                 andConditions.push({ 'clinicLabReferral.acceptanceStatus': cleanAcceptanceStatus });
             }
+        }
+
+        if (collectionType && String(collectionType).trim() !== '') {
+            andConditions.push({ 'clinicLabReferral.collectionType': String(collectionType).trim() });
         }
 
         if (clinicId) {
@@ -688,10 +691,11 @@ const getClinicLabDoctorReferrals = async (req, res) => {
         const [totalDocs, appointments] = await Promise.all([
             Appointment.countDocuments(query),
             Appointment.find(query)
-                .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients userId doctorId clinicLabReferral createdAt')
+                .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients address userId doctorId clinicLabReferral createdAt')
                 .populate('userId', 'name phone email gender age')
                 .populate('doctorId', 'name speciality cabinNumber profileImage')
                 .populate('clinicLabReferral.sentBy', 'name speciality cabinNumber')
+                .populate('clinicLabReferral.phlebotomistId', 'name phone vehicleNumber vehicleType status profilePic')
                 .sort({ 'clinicLabReferral.sentAt': -1, createdAt: -1 })
                 .skip(skip)
                 .limit(limitNum)
@@ -705,9 +709,8 @@ const getClinicLabDoctorReferrals = async (req, res) => {
                 (primaryPatient.relation || '').toLowerCase() === 'self' ||
                 (primaryPatient.patientName || '').toLowerCase().includes('myself');
 
-            const rawTests = Array.isArray(appt.clinicLabReferral?.tests)
-                ? appt.clinicLabReferral.tests
-                : [];
+            const ref = appt.clinicLabReferral || {};
+            const rawTests = Array.isArray(ref.tests) ? ref.tests : [];
 
             const normalizedTests = rawTests.map((t) => ({
                 ...t,
@@ -717,13 +720,13 @@ const getClinicLabDoctorReferrals = async (req, res) => {
             }));
 
             const tickedTests = normalizedTests.filter((t) => t.isTicked);
-            const computedTotal = tickedTests.reduce((sum, t) => sum + (Number(t?.price) || 0), 0);
-            const finalTotalLabAmount =
-                appt.clinicLabReferral?.totalLabAmount !== undefined &&
-                appt.clinicLabReferral?.totalLabAmount !== null &&
-                (tickedTests.length === 0 || Number(appt.clinicLabReferral.totalLabAmount) > 0)
-                    ? Number(appt.clinicLabReferral.totalLabAmount)
-                    : computedTotal;
+            const testsAmount = tickedTests.reduce((sum, t) => sum + (Number(t?.price) || 0), 0);
+
+            const resolvedCollectionType = ref.collectionType || '';
+            const sampleAtHomeCharge = resolvedCollectionType === 'homeCollection'
+                ? Math.max(0, Number(ref.sampleAtHomeCharge || 0))
+                : 0;
+            const totalLabAmount = testsAmount + sampleAtHomeCharge;
 
             return {
                 appointmentId: appt._id,
@@ -734,27 +737,46 @@ const getClinicLabDoctorReferrals = async (req, res) => {
                     name: isSelf ? (appt.userId?.name || primaryPatient.patientName) : primaryPatient.patientName,
                     age: primaryPatient.patientAge || appt.userId?.age || null,
                     gender: primaryPatient.gender || appt.userId?.gender || null,
-                    phone: appt.userId?.phone || ''
+                    phone: appt.userId?.phone || appt.address?.phone || ''
                 },
-                referredByDoctor: appt.clinicLabReferral?.sentBy || appt.doctorId || null,
-                priority: appt.clinicLabReferral?.priority || 'Routine',
-                status: appt.clinicLabReferral?.status || 'Sent',
-                acceptanceStatus: appt.clinicLabReferral?.acceptanceStatus || 'Pending',
-                rejectionReason: appt.clinicLabReferral?.rejectionReason || '',
-                respondedAt: appt.clinicLabReferral?.respondedAt || null,
-                sampleCollectedAt: appt.clinicLabReferral?.sampleCollectedAt || null,
-                notes: appt.clinicLabReferral?.notes || '',
-                testNote: appt.clinicLabReferral?.testNote || '',
+                referredByDoctor: ref.sentBy || appt.doctorId || null,
+                priority: ref.priority || 'Routine',
+                status: ref.status || 'Sent',
+                acceptanceStatus: ref.acceptanceStatus || 'Pending',
+                rejectionReason: ref.rejectionReason || '',
+                respondedAt: ref.respondedAt || null,
+                sampleCollectedAt: ref.sampleCollectedAt || null,
+
+                // Sample Collection & Home Visit Schedule Info
+                collectionMode: ref.collectionMode || '',
+                collectionType: resolvedCollectionType,
+                scheduledDate: ref.scheduledDate || null,
+                scheduledTime: ref.scheduledTime || '',
+                sampleAtHomeCharge,
+                collectionAddress: ref.collectionAddress || appt.address || null,
+                phlebotomist: ref.phlebotomistId || null,
+                homeCollectionTracking: ref.homeCollectionTracking || {
+                    status: 'None',
+                    otp: null,
+                    assignedAt: null,
+                    startedAt: null,
+                    arrivedAt: null,
+                    collectedAt: null
+                },
+
+                notes: ref.notes || '',
+                testNote: ref.testNote || '',
                 totalTestsCount: normalizedTests.length,
                 availableTestsCount: tickedTests.length,
                 unavailableTestsCount: normalizedTests.length - tickedTests.length,
-                totalLabAmount: finalTotalLabAmount,
-                paymentMode: appt.clinicLabReferral?.paymentMode || '',
-                paymentNotemessage: appt.clinicLabReferral?.paymentNotemessage || '',
-                paymentStatus: appt.clinicLabReferral?.paymentStatus || 'Pending',
-                paidAt: appt.clinicLabReferral?.paidAt || null,
+                testsAmount,
+                totalLabAmount,
+                paymentMode: ref.paymentMode || '',
+                paymentNotemessage: ref.paymentNotemessage || '',
+                paymentStatus: ref.paymentStatus || 'Pending',
+                paidAt: ref.paidAt || null,
                 tests: normalizedTests,
-                sentAt: appt.clinicLabReferral?.sentAt || appt.createdAt
+                sentAt: ref.sentAt || appt.createdAt
             };
         });
 
@@ -787,7 +809,7 @@ const getClinicLabDoctorReferralById = async (req, res) => {
             ? { $or: [{ _id: appointmentId }, { bookingId: appointmentId }] }
             : { bookingId: appointmentId };
 
-        let clinicId = (modelName === 'Clinic' || userRole === 'clinic')
+        const clinicId = (modelName === 'Clinic' || userRole === 'clinic')
             ? req.user.id
             : (req.user.clinicId || null);
 
@@ -798,44 +820,72 @@ const getClinicLabDoctorReferralById = async (req, res) => {
                 { 'clinicLabReferral.status': { $ne: 'None' } }
             ]
         })
-            .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients userId doctorId clinicalSummary clinicLabReferral')
+            .select('_id bookingId bookingType tokenNumber formattedToken appointmentDate appointmentTime patients address userId doctorId clinicalSummary clinicLabReferral')
             .populate('userId', 'name phone email gender age')
             .populate('doctorId', 'name speciality qualification cabinNumber profileImage')
             .populate('clinicLabReferral.sentBy', 'name speciality cabinNumber')
+            .populate('clinicLabReferral.phlebotomistId', 'name phone vehicleNumber vehicleType status profilePic')
             .lean();
 
         if (!appointment) {
             return res.status(404).json({
                 success: false,
-                message: "Lab test referral not found."
+                message: 'Lab test referral not found.'
             });
         }
 
-        const tests = Array.isArray(appointment.clinicLabReferral?.tests)
-            ? appointment.clinicLabReferral.tests
-            : [];
+        const ref = appointment.clinicLabReferral || {};
+        const rawTests = Array.isArray(ref.tests) ? ref.tests : [];
 
-        const computedTotalLabAmount = tests.reduce(
-            (sum, t) => sum + (Number(t?.price) || 0),
-            0
-        );
+        const normalizedTests = rawTests.map((t) => ({
+            ...t,
+            isAvailable: t.isAvailable !== false,
+            isTicked: t.isTicked !== false && t.isAvailable !== false,
+            testNote: t.testNote || ''
+        }));
 
-        const finalTotalLabAmount = Number(appointment.clinicLabReferral?.totalLabAmount) > 0
-            ? Number(appointment.clinicLabReferral.totalLabAmount)
-            : computedTotalLabAmount;
+        const tickedTests = normalizedTests.filter((t) => t.isTicked);
+        const testsAmount = tickedTests.reduce((sum, t) => sum + (Number(t?.price) || 0), 0);
+
+        const resolvedCollectionType = ref.collectionType || '';
+        const sampleAtHomeCharge = resolvedCollectionType === 'homeCollection'
+            ? Math.max(0, Number(ref.sampleAtHomeCharge || 0))
+            : 0;
+        const totalLabAmount = testsAmount + sampleAtHomeCharge;
 
         const normalizedLabReferral = {
-            ...(appointment.clinicLabReferral || {}),
-            tests,
-            acceptanceStatus: appointment.clinicLabReferral?.acceptanceStatus || 'Pending',
-            rejectionReason: appointment.clinicLabReferral?.rejectionReason || '',
-            respondedAt: appointment.clinicLabReferral?.respondedAt || null,
-            sampleCollectedAt: appointment.clinicLabReferral?.sampleCollectedAt || null,
-            paymentMode: appointment.clinicLabReferral?.paymentMode || '',
-            paymentNotemessage: appointment.clinicLabReferral?.paymentNotemessage || '',
-            paymentStatus: appointment.clinicLabReferral?.paymentStatus || 'Pending',
-            totalLabAmount: finalTotalLabAmount,
-            paidAt: appointment.clinicLabReferral?.paidAt || null
+            ...ref,
+            tests: normalizedTests,
+            testNote: ref.testNote || '',
+            acceptanceStatus: ref.acceptanceStatus || 'Pending',
+            rejectionReason: ref.rejectionReason || '',
+            respondedAt: ref.respondedAt || null,
+            sampleCollectedAt: ref.sampleCollectedAt || null,
+
+            // Sample Collection & Home Visit Schedule Info
+            collectionMode: ref.collectionMode || '',
+            collectionType: resolvedCollectionType,
+            scheduledDate: ref.scheduledDate || null,
+            scheduledTime: ref.scheduledTime || '',
+            sampleAtHomeCharge,
+            collectionAddress: ref.collectionAddress || appointment.address || null,
+            phlebotomistId: ref.phlebotomistId || null,
+            homeCollectionTracking: ref.homeCollectionTracking || {
+                status: 'None',
+                otp: null,
+                assignedAt: null,
+                startedAt: null,
+                arrivedAt: null,
+                collectedAt: null
+            },
+
+            // Billing & Payment Info
+            testsAmount,
+            paymentMode: ref.paymentMode || '',
+            paymentNotemessage: ref.paymentNotemessage || '',
+            paymentStatus: ref.paymentStatus || 'Pending',
+            totalLabAmount,
+            paidAt: ref.paidAt || null
         };
 
         return res.status(200).json({
@@ -844,8 +894,20 @@ const getClinicLabDoctorReferralById = async (req, res) => {
                 ...appointment,
                 clinicLabReferral: normalizedLabReferral,
                 labBillingSummary: {
-                    totalTestsCount: tests.length,
-                    totalLabAmount: finalTotalLabAmount,
+                    totalTestsCount: normalizedTests.length,
+                    availableTestsCount: tickedTests.length,
+                    unavailableTestsCount: normalizedTests.length - tickedTests.length,
+                    testsAmount,
+                    sampleAtHomeCharge,
+                    totalLabAmount,
+                    collectionMode: normalizedLabReferral.collectionMode,
+                    collectionType: normalizedLabReferral.collectionType,
+                    scheduledDate: normalizedLabReferral.scheduledDate,
+                    scheduledTime: normalizedLabReferral.scheduledTime,
+                    collectionAddress: normalizedLabReferral.collectionAddress,
+                    phlebotomist: normalizedLabReferral.phlebotomistId,
+                    homeCollectionTracking: normalizedLabReferral.homeCollectionTracking,
+                    testNote: normalizedLabReferral.testNote,
                     paymentMode: normalizedLabReferral.paymentMode,
                     paymentNotemessage: normalizedLabReferral.paymentNotemessage,
                     paymentStatus: normalizedLabReferral.paymentStatus,
