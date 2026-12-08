@@ -1830,7 +1830,7 @@ const uploadPrescriptionFlow = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 // =========================================================================
-// 1. GET USER BOOKINGS LIST (Lightweight / Card View Summary)
+// 1. GET MY BOOKINGS (Lightweight Card Summary View)
 // @route   GET /user/labs/my-bookings
 // @access  Private (User)
 // =========================================================================
@@ -1845,6 +1845,7 @@ const getMyBookings = async (req, res) => {
 
         let query = { userId };
 
+        // Support both Direct & Prescription-based active lifecycles
         if (tab === 'Active' || tab === 'Upcoming') {
             query.status = { 
                 $in: [
@@ -1880,7 +1881,10 @@ const getMyBookings = async (req, res) => {
                 .lean()
         ]);
 
-        // 🌟 LIGHTWEIGHT MAPPING: Clean response designed for fast mobile card rendering
+        // Helper to format web-friendly image path
+        const formatImg = (p) => p ? '/' + p.replace(/\\/g, '/').replace(/^public\//, '') : null;
+
+        // 🌟 Concise summary format for mobile & web cards
         const formattedBookings = bookings.map(b => {
             const testNames = (b.items?.tests || []).map(t => t.name || t.testId?.testName).filter(Boolean);
             const packageNames = (b.items?.packages || []).map(p => p.name || p.packageId?.packageName).filter(Boolean);
@@ -1899,7 +1903,7 @@ const getMyBookings = async (req, res) => {
                     name: b.labId?.name || "Diagnostic Lab",
                     city: b.labId?.city || "",
                     phone: b.labId?.phone || "",
-                    profileImage: b.labId?.profileImage || null
+                    profileImage: formatImg(b.labId?.profileImage)
                 },
                 patientsSummary: {
                     primaryPatientName: b.patients?.[0]?.name || "Self",
@@ -1942,7 +1946,7 @@ const getMyBookings = async (req, res) => {
 };
 
 // =========================================================================
-// 2. GET FULL BOOKING DETAILS WITH TIMELINE TRACKING
+// 2. GET FULL BOOKING DETAILS WITH DYNAMIC TIMELINE TRACKING
 // @route   GET /user/labs/details/:id/track
 // @access  Private (User)
 // =========================================================================
@@ -1958,14 +1962,14 @@ const getBookingDetails = async (req, res) => {
         };
 
         const booking = await LabBooking.findOne(query)
-            .populate('labId', 'name address city phone profileImage location')
-            .populate('phlebotomistId', 'name phone vehicleNumber profilePic status location')
-            .populate('items.tests.testId', 'testName mainCategory sampleType reportTime')
-            .populate('items.packages.packageId', 'packageName mainCategory sampleTypes reportTime')
+            .populate('labId', 'name address city state phone profileImage email location isHomeCollectionAvailable is24x7')
+            .populate('phlebotomistId', 'name phone vehicleNumber vehicleType profilePic status location')
+            .populate('items.tests.testId', 'testName mainCategory sampleType reportTime discountPrice amount parameters')
+            .populate('items.packages.packageId', 'packageName mainCategory sampleTypes reportTime offerPrice mrp tests')
             .lean();
 
         if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found." });
+            return res.status(404).json({ success: false, message: "Lab booking record not found." });
         }
 
         // 1. Multi-Patient Reports Mapping
@@ -1982,46 +1986,110 @@ const getBookingDetails = async (req, res) => {
             };
         });
 
-        // 2. 🌟 FULL LIFECYCLE TIMELINE TRACKER
+        // 2. 🌟 DYNAMIC TIMELINE TRACKER BUILDER (Supports all 14 booking statuses)
         const isCancelled = booking.status === 'Cancelled';
         const isPrescription = booking.bookingType === 'Prescription-Based';
         const isVisitLab = booking.collectionType === 'Visit Lab';
 
         let milestoneSteps = [];
 
+        // Prescription-Based Prefix Steps
         if (isPrescription) {
             milestoneSteps.push(
-                { key: 'Prescription Uploaded', title: 'Prescription Uploaded', desc: 'Prescription uploaded for doctor/lab evaluation.', time: booking.createdAt },
-                { key: 'Under Review', title: 'Under Review', desc: 'Laboratory is verifying prescribed tests.', time: null },
-                { key: 'Tests Added', title: 'Tests Quoted', desc: 'Quotation prepared for tests and charges.', time: null },
-                { key: 'Pending', title: 'Awaiting Payment', desc: 'Awaiting payment confirmation to proceed.', time: null }
+                { 
+                    key: 'Prescription Uploaded', 
+                    title: 'Prescription Uploaded', 
+                    desc: 'Prescription uploaded for doctor/lab audit.', 
+                    timestamp: booking.createdAt 
+                },
+                { 
+                    key: 'Under Review', 
+                    title: 'Under Review', 
+                    desc: 'Laboratory is verifying prescribed tests.', 
+                    timestamp: null 
+                },
+                { 
+                    key: 'Tests Added', 
+                    title: 'Tests Quoted', 
+                    desc: 'Diagnostic tests identified and bill quotation prepared.', 
+                    timestamp: null 
+                },
+                { 
+                    key: 'Pending', 
+                    title: 'Awaiting Payment', 
+                    desc: 'Awaiting patient payment to proceed.', 
+                    timestamp: null 
+                }
             );
         }
 
+        // Confirmed Step (Common)
         milestoneSteps.push({
             key: 'Confirmed',
             title: 'Booking Confirmed',
-            desc: isVisitLab ? 'Appointment confirmed for center visit.' : 'Booking confirmed for home sample collection.',
-            time: booking.createdAt
+            desc: isVisitLab ? 'Appointment confirmed for center walk-in visit.' : 'Booking confirmed for home sample collection.',
+            timestamp: booking.createdAt
         });
 
+        // Home Collection Phlebotomist Steps
         if (!isVisitLab) {
             milestoneSteps.push(
-                { key: 'Phlebotomist Assigned', title: 'Phlebotomist Assigned', desc: 'Phlebotomist assigned for home visit.', time: booking.assignedAt || null },
-                { key: 'Arrived', title: 'Arrived at Location', desc: 'Phlebotomist reached your address.', time: booking.arrivedAt || null },
-                { key: 'Sample Collected', title: 'Sample Collected', desc: 'Blood/diagnostic sample successfully drawn.', time: booking.collectedAt || null },
-                { key: 'Sample on the way to lab', title: 'Sample In-Transit', desc: 'Specimen in temperature-controlled transit to lab.', time: booking.sampleTransitStartedAt || null }
+                { 
+                    key: 'Phlebotomist Assigned', 
+                    title: 'Phlebotomist Assigned', 
+                    desc: 'Phlebotomist assigned to collect your sample.', 
+                    timestamp: booking.startedAt ? null : null 
+                },
+                { 
+                    key: 'Arrived', 
+                    title: 'Phlebotomist Arrived', 
+                    desc: 'Phlebotomist reached your pickup address.', 
+                    timestamp: booking.arrivedAt || null 
+                },
+                { 
+                    key: 'Sample Collected', 
+                    title: 'Sample Collected', 
+                    desc: 'Diagnostic sample successfully drawn and barcoded.', 
+                    timestamp: booking.collectedAt || null 
+                },
+                { 
+                    key: 'Sample on the way to lab', 
+                    title: 'Sample In-Transit', 
+                    desc: 'Specimen in temperature-controlled transit to laboratory.', 
+                    timestamp: booking.sampleTransitStartedAt || null 
+                }
             );
         }
 
+        // Lab Testing & Report Steps
         milestoneSteps.push(
-            { key: 'Sample Delivered to Lab', title: 'Delivered to Lab', desc: 'Sample safely received at diagnostic testing desk.', time: booking.sampleDeliveredToLabAt || booking.depositedAt || null },
-            { key: 'Testing', title: 'Testing in Progress', desc: 'Sample loaded into automated analyzer.', time: null },
-            { key: 'Report Generated', title: 'Report Generated', desc: 'Results evaluated by laboratory pathologist.', time: null },
-            { key: 'Completed', title: 'Completed', desc: 'All diagnostic test reports are ready for download.', time: null }
+            { 
+                key: 'Sample Delivered to Lab', 
+                title: 'Delivered to Lab', 
+                desc: 'Specimen safely received at laboratory accessioning desk.', 
+                timestamp: booking.sampleDeliveredToLabAt || booking.depositedAt || null 
+            },
+            { 
+                key: 'Testing', 
+                title: 'Testing in Progress', 
+                desc: 'Specimen loaded onto automated analyzer for testing.', 
+                timestamp: null 
+            },
+            { 
+                key: 'Report Generated', 
+                title: 'Report Generated', 
+                desc: 'Results recorded by laboratory pathologist.', 
+                timestamp: null 
+            },
+            { 
+                key: 'Completed', 
+                title: 'Completed', 
+                desc: 'All diagnostic test reports are ready for download.', 
+                timestamp: null 
+            }
         );
 
-        // Map status order indices
+        // Map status aliases ('Sample Deposited' maps to 'Sample Delivered to Lab')
         const statusAliasMap = { 'Sample Deposited': 'Sample Delivered to Lab' };
         const activeKey = statusAliasMap[booking.status] || booking.status;
         const currentIdx = milestoneSteps.findIndex(s => s.key === activeKey);
@@ -2034,12 +2102,13 @@ const getBookingDetails = async (req, res) => {
                 statusKey: step.key,
                 title: step.title,
                 description: step.desc,
-                timestamp: step.time || (isCurrent ? booking.updatedAt : null),
+                timestamp: step.timestamp || (isCurrent ? booking.updatedAt : null),
                 isCompleted: !isCancelled && isCompleted,
                 isCurrent: !isCancelled && isCurrent
             };
         });
 
+        // Append Cancelled milestone if order was cancelled
         if (isCancelled) {
             timeline.push({
                 stepNumber: timeline.length + 1,
@@ -2099,7 +2168,7 @@ const cancelBooking = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking record not found." });
         }
 
-        // 🚨 STRICT STATUS GUARD: Cannot cancel once blood sample has been drawn!
+        // 🚨 STRICT BUSINESS GUARD: Cannot cancel once blood sample has been drawn!
         const nonCancellableStatuses = [
             'Sample Collected', 
             'Sample on the way to lab', 
@@ -2114,7 +2183,7 @@ const cancelBooking = async (req, res) => {
             return res.status(400).json({
                 success: false,
                 errorType: "SAMPLE_ALREADY_COLLECTED",
-                message: `Cancellation Denied: Your blood/diagnostic specimen has already been drawn (Current Status: '${booking.status}'). Collected samples cannot be cancelled.`
+                message: `Cancellation Denied: Your blood/diagnostic specimen has already been drawn (Current Status: '${booking.status}'). The diagnostic procedure cannot be cancelled.`
             });
         }
 
@@ -2140,7 +2209,7 @@ const cancelBooking = async (req, res) => {
             booking.paymentStatus = 'Refund-Initiated';
         }
 
-        // Refund Subscription free delivery quota if one was consumed
+        // Refund subscription free delivery quota if one was consumed
         if (booking.billSummary?.deliveryCharge === 0 && booking.collectionType === 'Home Collection') {
             await refundBenefitCount(userId, 'freeLabDeliveriesCount');
         }
@@ -3378,14 +3447,17 @@ const searchMasterTestsForPrescription = async (req, res) => {
 // @desc    Create Lab Prescription Request (Validates Slot Availability Before Holding)
 // @route   POST /user/labs/prescription-request
 // @access  Private (User)
+// controllers/user/Lab/BookLab.js
+
 const createLabPrescriptionRequest = async (req, res) => {
     try {
-        const userId = req.user.id;
+        const userId = req.user?.id || req.user?._id;
         let {
             labId, collectionType, appointmentDate, appointmentTime,
             patients, address, requestedTests
         } = req.body;
 
+        // 1. Safe JSON String Parsing
         if (typeof patients === 'string') {
             try { patients = JSON.parse(patients); } catch (e) {}
         }
@@ -3396,23 +3468,147 @@ const createLabPrescriptionRequest = async (req, res) => {
             try { requestedTests = JSON.parse(requestedTests); } catch (e) {}
         }
 
+        // 2. Validation
         if (!labId || !collectionType || !appointmentDate || !appointmentTime) {
             return res.status(400).json({
                 success: false,
-                message: "labId, collectionType, appointmentDate, and appointmentTime are required."
+                message: "labId, collectionType, appointmentDate, and appointmentTime are required fields."
             });
         }
 
-        if (!req.file && (!req.body.prescriptionImage || req.body.prescriptionImage.trim() === "")) {
+        if (!mongoose.isValidObjectId(labId)) {
             return res.status(400).json({
                 success: false,
-                message: "Prescription image file is required."
+                message: "Invalid labId format."
             });
         }
 
-        const uploadedImage = req.file ? `/uploads/pharmacy_prescriptions/${req.file.filename}` : req.body.prescriptionImage;
+        // 🌟 3. Flexible File & Path Finder (Kisi bhi key se file aayi ho, handle karega)
+        const uploadedFile = req.file || (req.files && req.files.length > 0 ? req.files[0] : null);
+        const existingImagePath = req.body.prescriptionImage || req.body.prescriptionFile;
 
-        // 🚨 RACE-CONDITION CHECK: Ensure the selected slot is not already fully booked
+        if (!uploadedFile && (!existingImagePath || String(existingImagePath).trim() === "")) {
+            return res.status(400).json({
+                success: false,
+                message: "Prescription image file or image URL path is required."
+            });
+        }
+
+        const uploadedImage = uploadedFile 
+            ? `/uploads/prescriptions/${uploadedFile.filename}` 
+            : existingImagePath;
+
+        // 4. Smart Address Resolver
+        const currentUser = await User.findById(userId).lean();
+        let formattedAddress = {};
+
+        if (typeof address === 'string' && mongoose.isValidObjectId(address)) {
+            const matchedAddr = (currentUser?.userAddress || []).find(a => String(a._id) === String(address));
+            if (matchedAddr) {
+                formattedAddress = {
+                    name: matchedAddr.name || currentUser?.name || "Patient",
+                    phone: matchedAddr.phone || currentUser?.phone || "",
+                    houseNo: matchedAddr.houseNo || "",
+                    sector: matchedAddr.sector || "",
+                    landmark: matchedAddr.landmark || "",
+                    city: matchedAddr.city || "",
+                    state: matchedAddr.state || "",
+                    pincode: matchedAddr.pincode || "",
+                    addressType: matchedAddr.addressType || "Home"
+                };
+            }
+        } else if (address && typeof address === 'object') {
+            formattedAddress = {
+                name: address.name || currentUser?.name || "Patient",
+                phone: address.phone || currentUser?.phone || "",
+                houseNo: address.houseNo || "",
+                sector: address.sector || "",
+                landmark: address.landmark || "",
+                city: address.city || "",
+                state: address.state || "",
+                pincode: address.pincode || "",
+                addressType: address.addressType || "Home"
+            };
+        }
+
+        // 5. Smart Patients Resolver
+        let formattedPatients = [];
+        if (Array.isArray(patients) && patients.length > 0) {
+            for (let p of patients) {
+                if (typeof p === 'string') {
+                    if (p.toLowerCase() === 'self') {
+                        formattedPatients.push({
+                            patientId: "Self",
+                            name: currentUser?.name || "Patient",
+                            age: Number(currentUser?.age) || 25,
+                            gender: currentUser?.gender ? (currentUser.gender.charAt(0).toUpperCase() + currentUser.gender.slice(1).toLowerCase()) : "Other",
+                            relation: "Self"
+                        });
+                    } else {
+                        const member = (currentUser?.familyMember || []).find(m => String(m._id) === String(p));
+                        if (member) {
+                            formattedPatients.push({
+                                patientId: String(member._id),
+                                name: member.memberName,
+                                age: Number(member.age) || 20,
+                                gender: ['Male', 'Female', 'Other'].includes(member.gender) ? member.gender : "Other",
+                                relation: member.relation || "Family"
+                            });
+                        }
+                    }
+                } else if (p && typeof p === 'object') {
+                    let g = "Other";
+                    if (p.gender) {
+                        const rawG = String(p.gender).trim().toLowerCase();
+                        if (rawG === 'male' || rawG === 'm') g = "Male";
+                        else if (rawG === 'female' || rawG === 'f') g = "Female";
+                    }
+
+                    formattedPatients.push({
+                        patientId: p.patientId ? String(p.patientId) : "Self",
+                        name: p.name || currentUser?.name || "Patient",
+                        age: Number(p.age) || 25,
+                        gender: g,
+                        relation: p.relation || "Self"
+                    });
+                }
+            }
+        }
+
+        if (formattedPatients.length === 0) {
+            formattedPatients = [{
+                patientId: "Self",
+                name: currentUser?.name || "Patient",
+                age: Number(currentUser?.age) || 25,
+                gender: "Other",
+                relation: "Self"
+            }];
+        }
+
+        // 6. RequestedTests Sanitizer (masterId: "" fix)
+        let formattedTests = [];
+        if (Array.isArray(requestedTests)) {
+            formattedTests = requestedTests.map(t => {
+                let validMasterId = null;
+                if (t.masterId && mongoose.isValidObjectId(t.masterId)) {
+                    validMasterId = new mongoose.Types.ObjectId(t.masterId);
+                }
+
+                let pType = 'Manual';
+                if (['LabTest', 'LabPackage', 'Manual'].includes(t.productType)) {
+                    pType = t.productType;
+                }
+
+                return {
+                    name: String(t.name || "Diagnostic Test").trim(),
+                    price: Number(t.price) || 0,
+                    masterId: validMasterId,
+                    productType: pType
+                };
+            });
+        }
+
+        // 7. Slot Availability Check
         const config = await Availability.findOne({ vendorId: labId, vendorType: 'Lab' }).lean();
         if (config && config.maxClientsPerSlot > 0) {
             const startOfDay = moment(appointmentDate).startOf('day').toDate();
@@ -3442,8 +3638,10 @@ const createLabPrescriptionRequest = async (req, res) => {
             }
         }
 
+        // 8. Generate Request ID
         const requestId = `HK-LREQ-${Date.now().toString().slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
 
+        // 9. Create Request Document
         const newRequest = await LabPrescriptionRequest.create({
             requestId,
             userId,
@@ -3452,17 +3650,13 @@ const createLabPrescriptionRequest = async (req, res) => {
             collectionType,
             appointmentDate: new Date(appointmentDate),
             appointmentTime: String(appointmentTime).trim(),
-            patients: Array.isArray(patients) && patients.length > 0 ? patients : [{
-                patientId: "Self",
-                name: req.user.name || "Patient",
-                relation: "Self"
-            }],
-            address: address || {},
-            requestedTests: Array.isArray(requestedTests) ? requestedTests : [],
+            patients: formattedPatients,
+            address: formattedAddress,
+            requestedTests: formattedTests,
             status: 'Pending Review'
         });
 
-        // Notify Lab Vendor
+        // 10. Push Notification
         try {
             await sendPushNotification(
                 labId,
@@ -3482,7 +3676,8 @@ const createLabPrescriptionRequest = async (req, res) => {
 
     } catch (error) {
         console.error("Create Lab Prescription Request Error:", error);
-        res.status(500).json({ success: false, message: error.message });
+        const statusCode = (error.name === 'ValidationError' || error.name === 'CastError') ? 400 : 500;
+        res.status(statusCode).json({ success: false, message: error.message });
     }
 };
 

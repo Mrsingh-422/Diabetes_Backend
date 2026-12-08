@@ -135,7 +135,8 @@ router.get('/prescription/search-tests', protect('user'), searchMasterTestsForPr
 router.post(
     '/prescription-request', 
     protect('user'), 
-    prescriptionUploads.single('prescriptionImage'), // single upload key
+    // prescriptionUploads.single('prescriptionImage'), // single upload key
+    prescriptionUploads.any(), // 👈 .single('prescriptionImage') ki jagah .any() lagayein
     createLabPrescriptionRequest
 );
 router.patch('/prescription-request/cancel/:requestId', protect('user'), cancelLabPrescriptionRequest);
