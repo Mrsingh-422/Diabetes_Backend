@@ -29,7 +29,7 @@ const {
     verifyLabPrescriptionPayment,
     getAllCategories,getTestsByCategory,
     getBodyPartsList,getTestsByBodyPart,
-    getMainCategories, getTestsByMainCategory 
+    getMainCategories, getTestsByMainCategory,searchAllTestsAndPackages 
 
     
 } = require('../../../controllers/user/Lab/BookLab');
@@ -38,6 +38,8 @@ const {
 
 //ye api application ke liye hai jo user ko lab test book karne me help karega
 router.post('/test-suggestions', getTestSuggestions);
+router.get('/search-all', searchAllTestsAndPackages);
+
 
 
 router.get('/standard-tests', getStandardCatalogTests);

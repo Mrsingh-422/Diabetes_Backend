@@ -5232,6 +5232,531 @@ const getTestsByMainCategory = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+// @desc    Unified Search & Browse API for ALL Lab Tests and Packages (Supports Partial & Related Keyword Matching)
+// @route   GET /user/labs/search-all
+// @access  Public
+const searchAllTestsAndPackages = async (req, res) => {
+    try {
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
+        const skip = (page - 1) * limit;
+
+        const rawSearch = (req.query.search || req.query.query || req.query.q || '').trim();
+        const rawType = (req.query.type || 'All').trim().toLowerCase(); // 'all', 'test'/'labtest', 'package'/'labpackage'
+        const mainCategory = (req.query.mainCategory || '').trim();
+        const category = (req.query.category || '').trim();
+        const gender = (req.query.gender || '').trim();
+        const labId = (req.query.labId || req.query.vendorId || '').trim();
+
+        const includeTests = !['package', 'labpackage', 'packages'].includes(rawType);
+        const includePackages = !['test', 'labtest', 'tests'].includes(rawType);
+
+        const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedSearch = escapeRegex(rawSearch);
+        const searchTokens = rawSearch
+            .split(/[\s,]+/)
+            .map(t => t.trim())
+            .filter(Boolean)
+            .map(t => escapeRegex(t));
+
+        const fetchCap = skip + limit;
+
+        // =====================================================================
+        // CASE A: SPECIFIC LAB INVENTORY SEARCH (?labId=...)
+        // =====================================================================
+        if (labId && mongoose.isValidObjectId(labId)) {
+            const labObjectId = new mongoose.Types.ObjectId(labId);
+
+            // 1. Lab Tests Pipeline
+            const labTestMatch = { labId: labObjectId, isActive: true };
+            if (mainCategory) labTestMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+
+            const testPipeline = [
+                { $match: labTestMatch },
+                {
+                    $lookup: {
+                        from: 'masterlabtests',
+                        localField: 'masterTestId',
+                        foreignField: '_id',
+                        as: 'master'
+                    }
+                },
+                { $unwind: { path: '$master', preserveNullAndEmptyArrays: true } }
+            ];
+
+            if (category) {
+                testPipeline.push({
+                    $match: { 'master.category': new RegExp(`^${escapeRegex(category)}$`, 'i') }
+                });
+            }
+            if (gender) {
+                testPipeline.push({
+                    $match: { 'master.gender': { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] } }
+                });
+            }
+
+            if (rawSearch) {
+                const tokenNameMatches = searchTokens.map(tok => ({ testName: { $regex: tok, $options: 'i' } }));
+                testPipeline.push({
+                    $match: {
+                        $or: [
+                            { testName: { $regex: escapedSearch, $options: 'i' } },
+                            ...(tokenNameMatches.length > 1 ? [{ $and: tokenNameMatches }] : []),
+                            { mainCategory: { $regex: escapedSearch, $options: 'i' } },
+                            { 'master.category': { $regex: escapedSearch, $options: 'i' } },
+                            { 'master.testCode': { $regex: escapedSearch, $options: 'i' } },
+                            { 'master.parameters': { $regex: escapedSearch, $options: 'i' } },
+                            { description: { $regex: escapedSearch, $options: 'i' } }
+                        ]
+                    }
+                });
+            }
+
+            testPipeline.push({
+                $addFields: {
+                    relevanceScore: rawSearch
+                        ? {
+                            $cond: [
+                                { $regexMatch: { input: { $ifNull: ['$testName', ''] }, regex: `^${escapedSearch}`, options: 'i' } },
+                                3,
+                                {
+                                    $cond: [
+                                        { $regexMatch: { input: { $ifNull: ['$testName', ''] }, regex: escapedSearch, options: 'i' } },
+                                        2,
+                                        1
+                                    ]
+                                }
+                            ]
+                        }
+                        : 0
+                }
+            });
+
+            testPipeline.push({
+                $project: {
+                    _id: 1,
+                    itemType: { $literal: 'LabTest' },
+                    productType: { $literal: 'LabTest' },
+                    masterId: '$masterTestId',
+                    labTestId: '$_id',
+                    labPackageId: { $literal: null },
+                    name: '$testName',
+                    code: '$master.testCode',
+                    mainCategory: '$mainCategory',
+                    category: { $ifNull: ['$master.category', 'General'] },
+                    sampleType: '$sampleType',
+                    sampleTypes: {
+                        $cond: [{ $ifNull: ['$sampleType', false] }, ['$sampleType'], []]
+                    },
+                    gender: { $ifNull: ['$master.gender', 'Both'] },
+                    standardMRP: '$amount',
+                    minPrice: { $ifNull: ['$discountPrice', '$amount'] },
+                    mrp: '$amount',
+                    discountPercent: '$discountPercent',
+                    reportTime: '$reportTime',
+                    pretestPreparation: { $ifNull: ['$precaution', '$master.pretestPreparation'] },
+                    parameters: { $ifNull: ['$master.parameters', []] },
+                    testNames: { $literal: [] },
+                    testCount: { $size: { $ifNull: ['$master.parameters', []] } },
+                    packageImage: { $literal: null },
+                    vendorCount: { $literal: 1 },
+                    hasVendor: { $literal: 1 },
+                    inLabInventory: { $literal: true },
+                    relevanceScore: 1
+                }
+            });
+
+            testPipeline.push({ $sort: { relevanceScore: -1, name: 1 } });
+            testPipeline.push({
+                $facet: {
+                    metadata: [{ $count: 'total' }],
+                    items: [{ $limit: fetchCap }]
+                }
+            });
+
+            // 2. Lab Packages Pipeline
+            const labPkgMatch = { labId: labObjectId, isActive: true };
+            if (mainCategory) labPkgMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+            if (category) labPkgMatch.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+            if (gender) labPkgMatch.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+
+            const pkgPipeline = [
+                { $match: labPkgMatch },
+                {
+                    $lookup: {
+                        from: 'masterlabtests',
+                        localField: 'tests',
+                        foreignField: '_id',
+                        as: 'testsData',
+                        pipeline: [{ $project: { _id: 0, testName: 1 } }]
+                    }
+                }
+            ];
+
+            if (rawSearch) {
+                const tokenNameMatches = searchTokens.map(tok => ({ packageName: { $regex: tok, $options: 'i' } }));
+                pkgPipeline.push({
+                    $match: {
+                        $or: [
+                            { packageName: { $regex: escapedSearch, $options: 'i' } },
+                            ...(tokenNameMatches.length > 1 ? [{ $and: tokenNameMatches }] : []),
+                            { mainCategory: { $regex: escapedSearch, $options: 'i' } },
+                            { category: { $regex: escapedSearch, $options: 'i' } },
+                            { shortDescription: { $regex: escapedSearch, $options: 'i' } },
+                            { description: { $regex: escapedSearch, $options: 'i' } },
+                            { tags: { $regex: escapedSearch, $options: 'i' } },
+                            { 'testsData.testName': { $regex: escapedSearch, $options: 'i' } }
+                        ]
+                    }
+                });
+            }
+
+            pkgPipeline.push({
+                $addFields: {
+                    relevanceScore: rawSearch
+                        ? {
+                            $cond: [
+                                { $regexMatch: { input: { $ifNull: ['$packageName', ''] }, regex: `^${escapedSearch}`, options: 'i' } },
+                                3,
+                                {
+                                    $cond: [
+                                        { $regexMatch: { input: { $ifNull: ['$packageName', ''] }, regex: escapedSearch, options: 'i' } },
+                                        2,
+                                        1
+                                    ]
+                                }
+                            ]
+                        }
+                        : 0
+                }
+            });
+
+            pkgPipeline.push({
+                $project: {
+                    _id: 1,
+                    itemType: { $literal: 'LabPackage' },
+                    productType: { $literal: 'LabPackage' },
+                    masterId: { $ifNull: ['$masterPackageId', '$_id'] },
+                    labTestId: { $literal: null },
+                    labPackageId: '$_id',
+                    name: '$packageName',
+                    code: { $literal: null },
+                    mainCategory: { $ifNull: ['$mainCategory', 'Pathology'] },
+                    category: { $ifNull: ['$category', 'Package'] },
+                    sampleType: { $arrayElemAt: [{ $ifNull: ['$sampleTypes', '$sampleType'] }, 0] },
+                    sampleTypes: { $ifNull: ['$sampleTypes', { $ifNull: ['$sampleType', []] }] },
+                    gender: { $ifNull: ['$gender', 'Both'] },
+                    standardMRP: '$mrp',
+                    minPrice: { $ifNull: ['$offerPrice', '$mrp'] },
+                    mrp: '$mrp',
+                    discountPercent: '$discountPercent',
+                    reportTime: '$reportTime',
+                    pretestPreparation: '$precaution',
+                    parameters: { $literal: [] },
+                    testNames: '$testsData.testName',
+                    testCount: { $size: { $ifNull: ['$tests', []] } },
+                    packageImage: '$packageImage',
+                    vendorCount: { $literal: 1 },
+                    hasVendor: { $literal: 1 },
+                    inLabInventory: { $literal: true },
+                    relevanceScore: 1
+                }
+            });
+
+            pkgPipeline.push({ $sort: { relevanceScore: -1, name: 1 } });
+            pkgPipeline.push({
+                $facet: {
+                    metadata: [{ $count: 'total' }],
+                    items: [{ $limit: fetchCap }]
+                }
+            });
+
+            const [testRes, pkgRes] = await Promise.all([
+                includeTests ? LabTest.aggregate(testPipeline) : Promise.resolve([{ metadata: [], items: [] }]),
+                includePackages ? LabPackage.aggregate(pkgPipeline) : Promise.resolve([{ metadata: [], items: [] }])
+            ]);
+
+            const totalTests = testRes[0]?.metadata[0]?.total || 0;
+            const totalPackages = pkgRes[0]?.metadata[0]?.total || 0;
+            const total = totalTests + totalPackages;
+
+            const combined = [...(testRes[0]?.items || []), ...(pkgRes[0]?.items || [])];
+            combined.sort((a, b) => {
+                if ((b.relevanceScore || 0) !== (a.relevanceScore || 0)) return (b.relevanceScore || 0) - (a.relevanceScore || 0);
+                return String(a.name || '').localeCompare(String(b.name || ''));
+            });
+
+            const paginatedData = combined.slice(skip, skip + limit);
+
+            return res.status(200).json({
+                success: true,
+                scope: 'Lab',
+                labId,
+                search: rawSearch,
+                total,
+                totalTests,
+                totalPackages,
+                count: paginatedData.length,
+                currentPage: page,
+                totalPages: Math.ceil(total / limit),
+                data: paginatedData
+            });
+        }
+
+        // =====================================================================
+        // CASE B: GLOBAL CATALOG SEARCH (ALL MasterLabTest + MasterLabPackage)
+        // =====================================================================
+
+        // 1. Master Tests Pipeline
+        const testMatch = { isActive: true };
+        if (mainCategory) testMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+        if (category) testMatch.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+        if (gender) testMatch.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+
+        if (rawSearch) {
+            const tokenNameMatches = searchTokens.map(tok => ({ testName: { $regex: tok, $options: 'i' } }));
+            testMatch.$or = [
+                { testName: { $regex: escapedSearch, $options: 'i' } },
+                ...(tokenNameMatches.length > 1 ? [{ $and: tokenNameMatches }] : []),
+                { testCode: { $regex: escapedSearch, $options: 'i' } },
+                { mainCategory: { $regex: escapedSearch, $options: 'i' } },
+                { category: { $regex: escapedSearch, $options: 'i' } },
+                { parameters: { $regex: escapedSearch, $options: 'i' } }
+            ];
+        }
+
+        const masterTestPipeline = [
+            { $match: testMatch },
+            {
+                $lookup: {
+                    from: 'labtests',
+                    localField: '_id',
+                    foreignField: 'masterTestId',
+                    as: 'vendorList',
+                    pipeline: [{ $match: { isActive: true } }]
+                }
+            },
+            {
+                $addFields: {
+                    vendorCount: { $size: '$vendorList' },
+                    hasVendor: { $cond: [{ $gt: [{ $size: '$vendorList' }, 0] }, 1, 0] },
+                    minPrice: {
+                        $cond: {
+                            if: { $gt: [{ $size: '$vendorList' }, 0] },
+                            then: { $min: '$vendorList.discountPrice' },
+                            else: '$standardMRP'
+                        }
+                    },
+                    relevanceScore: rawSearch
+                        ? {
+                            $cond: [
+                                { $regexMatch: { input: { $ifNull: ['$testName', ''] }, regex: `^${escapedSearch}`, options: 'i' } },
+                                3,
+                                {
+                                    $cond: [
+                                        { $regexMatch: { input: { $ifNull: ['$testName', ''] }, regex: escapedSearch, options: 'i' } },
+                                        2,
+                                        1
+                                    ]
+                                }
+                            ]
+                        }
+                        : 0
+                }
+            },
+            {
+                $project: {
+                    _id: 1,
+                    itemType: { $literal: 'LabTest' },
+                    productType: { $literal: 'LabTest' },
+                    masterId: '$_id',
+                    name: '$testName',
+                    code: '$testCode',
+                    mainCategory: '$mainCategory',
+                    category: { $ifNull: ['$category', 'General'] },
+                    sampleType: '$sampleType',
+                    sampleTypes: {
+                        $cond: [{ $ifNull: ['$sampleType', false] }, ['$sampleType'], []]
+                    },
+                    gender: { $ifNull: ['$gender', 'Both'] },
+                    standardMRP: '$standardMRP',
+                    minPrice: '$minPrice',
+                    pretestPreparation: '$pretestPreparation',
+                    parameters: { $ifNull: ['$parameters', []] },
+                    testNames: { $literal: [] },
+                    testCount: { $size: { $ifNull: ['$parameters', []] } },
+                    packageImage: { $literal: null },
+                    vendorCount: 1,
+                    hasVendor: 1,
+                    inLabInventory: { $gt: ['$vendorCount', 0] },
+                    relevanceScore: 1
+                }
+            },
+            { $sort: { relevanceScore: -1, hasVendor: -1, vendorCount: -1, name: 1 } },
+            {
+                $facet: {
+                    metadata: [{ $count: 'total' }],
+                    items: [{ $limit: fetchCap }]
+                }
+            }
+        ];
+
+        // 2. Master Packages Pipeline
+        const pkgMatch = { isActive: true };
+        if (mainCategory) pkgMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+        if (category) pkgMatch.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+        if (gender) pkgMatch.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+
+        const masterPkgPipeline = [
+            { $match: pkgMatch },
+            {
+                $lookup: {
+                    from: 'masterlabtests',
+                    localField: 'tests',
+                    foreignField: '_id',
+                    as: 'testsData',
+                    pipeline: [{ $project: { _id: 0, testName: 1 } }]
+                }
+            }
+        ];
+
+        if (rawSearch) {
+            const tokenNameMatches = searchTokens.map(tok => ({ packageName: { $regex: tok, $options: 'i' } }));
+            masterPkgPipeline.push({
+                $match: {
+                    $or: [
+                        { packageName: { $regex: escapedSearch, $options: 'i' } },
+                        ...(tokenNameMatches.length > 1 ? [{ $and: tokenNameMatches }] : []),
+                        { mainCategory: { $regex: escapedSearch, $options: 'i' } },
+                        { category: { $regex: escapedSearch, $options: 'i' } },
+                        { shortDescription: { $regex: escapedSearch, $options: 'i' } },
+                        { tags: { $regex: escapedSearch, $options: 'i' } },
+                        { lifestyleTags: { $regex: escapedSearch, $options: 'i' } },
+                        { 'testsData.testName': { $regex: escapedSearch, $options: 'i' } }
+                    ]
+                }
+            });
+        }
+
+        masterPkgPipeline.push(
+            {
+                $lookup: {
+                    from: 'labpackages',
+                    localField: '_id',
+                    foreignField: 'masterPackageId',
+                    as: 'vendorList',
+                    pipeline: [{ $match: { isActive: true } }]
+                }
+            },
+            {
+                $addFields: {
+                    vendorCount: { $size: '$vendorList' },
+                    hasVendor: { $cond: [{ $gt: [{ $size: '$vendorList' }, 0] }, 1, 0] },
+                    minPrice: {
+                        $cond: {
+                            if: { $gt: [{ $size: '$vendorList' }, 0] },
+                            then: { $min: '$vendorList.offerPrice' },
+                            else: '$standardMRP'
+                        }
+                    },
+                    relevanceScore: rawSearch
+                        ? {
+                            $cond: [
+                                { $regexMatch: { input: { $ifNull: ['$packageName', ''] }, regex: `^${escapedSearch}`, options: 'i' } },
+                                3,
+                                {
+                                    $cond: [
+                                        { $regexMatch: { input: { $ifNull: ['$packageName', ''] }, regex: escapedSearch, options: 'i' } },
+                                        2,
+                                        1
+                                    ]
+                                }
+                            ]
+                        }
+                        : 0
+                }
+            },
+            {
+                $project: {
+                    _id: 1,
+                    itemType: { $literal: 'LabPackage' },
+                    productType: { $literal: 'LabPackage' },
+                    masterId: '$_id',
+                    name: '$packageName',
+                    code: { $literal: null },
+                    mainCategory: { $ifNull: ['$mainCategory', 'Pathology'] },
+                    category: { $ifNull: ['$category', 'Package'] },
+                    sampleType: { $arrayElemAt: [{ $ifNull: ['$sampleTypes', []] }, 0] },
+                    sampleTypes: { $ifNull: ['$sampleTypes', []] },
+                    gender: { $ifNull: ['$gender', 'Both'] },
+                    standardMRP: '$standardMRP',
+                    minPrice: '$minPrice',
+                    reportTime: '$reportTime',
+                    pretestPreparation: {
+                        $cond: [
+                            { $gt: [{ $size: { $ifNull: ['$preparations', []] } }, 0] },
+                            { $reduce: { input: '$preparations', initialValue: '', in: { $cond: [{ $eq: ['$$value', ''] }, '$$this', { $concat: ['$$value', ', ', '$$this'] }] } } },
+                            ''
+                        ]
+                    },
+                    parameters: { $literal: [] },
+                    testNames: '$testsData.testName',
+                    testCount: { $size: { $ifNull: ['$tests', []] } },
+                    packageImage: '$packageImage',
+                    vendorCount: 1,
+                    hasVendor: 1,
+                    inLabInventory: { $gt: ['$vendorCount', 0] },
+                    relevanceScore: 1
+                }
+            },
+            { $sort: { relevanceScore: -1, hasVendor: -1, vendorCount: -1, name: 1 } },
+            {
+                $facet: {
+                    metadata: [{ $count: 'total' }],
+                    items: [{ $limit: fetchCap }]
+                }
+            }
+        );
+
+        const [testRes, pkgRes] = await Promise.all([
+            includeTests ? MasterLabTest.aggregate(masterTestPipeline) : Promise.resolve([{ metadata: [], items: [] }]),
+            includePackages ? MasterLabPackage.aggregate(masterPkgPipeline) : Promise.resolve([{ metadata: [], items: [] }])
+        ]);
+
+        const totalTests = testRes[0]?.metadata[0]?.total || 0;
+        const totalPackages = pkgRes[0]?.metadata[0]?.total || 0;
+        const total = totalTests + totalPackages;
+
+        const combined = [...(testRes[0]?.items || []), ...(pkgRes[0]?.items || [])];
+
+        // Global merge sort: Relevance -> Vendor Availability -> Vendor Count -> Name
+        combined.sort((a, b) => {
+            if ((b.relevanceScore || 0) !== (a.relevanceScore || 0)) return (b.relevanceScore || 0) - (a.relevanceScore || 0);
+            if ((b.hasVendor || 0) !== (a.hasVendor || 0)) return (b.hasVendor || 0) - (a.hasVendor || 0);
+            if ((b.vendorCount || 0) !== (a.vendorCount || 0)) return (b.vendorCount || 0) - (a.vendorCount || 0);
+            return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+
+        const paginatedData = combined.slice(skip, skip + limit);
+
+        res.status(200).json({
+            success: true,
+            scope: 'Global',
+            search: rawSearch,
+            total,
+            totalTests,
+            totalPackages,
+            count: paginatedData.length,
+            currentPage: page,
+            totalPages: Math.ceil(total / limit),
+            data: paginatedData
+        });
+    } catch (error) {
+        console.error('searchAllTestsAndPackages Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = { 
         getStandardCatalogTests,searchStandardTests, getStandardPackages, searchStandardPackages,getFemaleStandardPackages,getFemaleStandardTests,getSearchSuggestions,getLabSuggestions,
     getLabs, getLabDetails,getLabInventoryTests,searchLabInventoryTests,getLabInventoryPackages,searchLabInventoryPackages,
@@ -5254,5 +5779,5 @@ module.exports = {
     payAndConfirmLabRequest,
     verifyLabPrescriptionPayment,
     retryLabPayment,getAllCategories,getTestsByCategory,getBodyPartsList,getTestsByBodyPart,
-       getMainCategories, getTestsByMainCategory 
+       getMainCategories, getTestsByMainCategory ,searchAllTestsAndPackages
 };
