@@ -4,6 +4,9 @@ const Wallet = require('../../../models/Wallet');
 const MasterReportTemplate = require('../../../models/MasterReportTemplate');
 const LabPrescriptionRequest = require('../../../models/LabPrescriptionRequest'); 
 const MasterLabTest = require('../../../models/MasterLabTest'); 
+const LabTest = require('../../../models/LabTest');
+const LabPackage = require('../../../models/LabPackage');
+const MasterLabPackage = require('../../../models/MasterLabPackage');
 const Driver = require('../../../models/Driver');
 const moment = require('moment');
 const fs = require('fs');
@@ -1094,70 +1097,197 @@ const getLabOrderHistory = async (req, res) => {
 ////////////////////// AI SCAN PRESCRIPTION ////////////////////
 ////////////////////////////////////////////////////////////////
 
+// HELPER: Enriches requestedTests with Master details & current Lab's catalog price/availability
+const enrichPrescriptionRequests = async (requestsList, labId) => {
+    const isArray = Array.isArray(requestsList);
+    const docs = isArray ? requestsList : [requestsList];
+
+    const masterIds = [];
+    for (const doc of docs) {
+        if (Array.isArray(doc?.requestedTests)) {
+            for (const rt of doc.requestedTests) {
+                if (rt.masterId && mongoose.isValidObjectId(rt.masterId)) {
+                    masterIds.push(new mongoose.Types.ObjectId(rt.masterId));
+                }
+            }
+        }
+    }
+
+    // Fetch Master & Lab Inventory records in parallel
+    const [masterTests, masterPackages, labTests, labPackages] = await Promise.all([
+        masterIds.length > 0
+            ? MasterLabTest.find({ _id: { $in: masterIds } })
+                .select('testName testCode mainCategory category sampleType pretestPreparation standardMRP')
+                .lean()
+            : [],
+        masterIds.length > 0
+            ? MasterLabPackage.find({ _id: { $in: masterIds } })
+                .select('packageName mainCategory category sampleTypes reportTime standardMRP')
+                .lean()
+            : [],
+        LabTest.find({ labId, isActive: true })
+            .select('_id masterTestId testName mainCategory sampleType reportTime amount discountPercent discountPrice')
+            .lean(),
+        LabPackage.find({ labId, isActive: true })
+            .select('_id masterPackageId packageName mainCategory sampleTypes reportTime mrp discountPercent offerPrice')
+            .lean()
+    ]);
+
+    const masterTestMap = new Map(masterTests.map(t => [String(t._id), t]));
+    const masterPkgMap = new Map(masterPackages.map(p => [String(p._id), p]));
+
+    const labTestByMasterMap = new Map();
+    const labTestByNameMap = new Map();
+    labTests.forEach(lt => {
+        if (lt.masterTestId) labTestByMasterMap.set(String(lt.masterTestId), lt);
+        labTestByMasterMap.set(String(lt._id), lt);
+        if (lt.testName) labTestByNameMap.set(lt.testName.trim().toLowerCase(), lt);
+    });
+
+    const labPkgByMasterMap = new Map();
+    const labPkgByNameMap = new Map();
+    labPackages.forEach(lp => {
+        if (lp.masterPackageId) labPkgByMasterMap.set(String(lp.masterPackageId), lp);
+        labPkgByMasterMap.set(String(lp._id), lp);
+        if (lp.packageName) labPkgByNameMap.set(lp.packageName.trim().toLowerCase(), lp);
+    });
+
+    const enrichedDocs = docs.map(doc => {
+        const enrichedTests = (doc.requestedTests || []).map(rt => {
+            const mId = rt.masterId ? String(rt.masterId) : null;
+            const lowerName = (rt.name || '').trim().toLowerCase();
+
+            const masterTest = mId ? masterTestMap.get(mId) : null;
+            const masterPkg = mId ? masterPkgMap.get(mId) : null;
+
+            const labTest = (mId && labTestByMasterMap.get(mId)) || labTestByNameMap.get(lowerName) || null;
+            const labPkg = (mId && labPkgByMasterMap.get(mId)) || labPkgByNameMap.get(lowerName) || null;
+
+            const isPkg = rt.productType === 'LabPackage' || Boolean(masterPkg || labPkg);
+            const inLabInventory = Boolean(labTest || labPkg);
+
+            const labSellingPrice = isPkg
+                ? (labPkg?.offerPrice ?? labPkg?.mrp ?? null)
+                : (labTest?.discountPrice ?? labTest?.amount ?? null);
+
+            const mrp = isPkg
+                ? (labPkg?.mrp ?? masterPkg?.standardMRP ?? rt.price ?? 0)
+                : (labTest?.amount ?? masterTest?.standardMRP ?? rt.price ?? 0);
+
+            const effectivePrice = Number(
+                labSellingPrice !== null
+                    ? labSellingPrice
+                    : (rt.price && rt.price > 0 ? rt.price : mrp)
+            );
+
+            return {
+                _id: rt._id,
+                masterId: rt.masterId || null,
+                productType: rt.productType || (isPkg ? 'LabPackage' : 'Manual'),
+                name: rt.name || labTest?.testName || labPkg?.packageName || masterTest?.testName || masterPkg?.packageName || "Diagnostic Test",
+                price: effectivePrice,
+                mrp: Number(mrp) || 0,
+                labPrice: labSellingPrice !== null ? Number(labSellingPrice) : null,
+                inLabInventory,
+                labTestId: labTest?._id || null,
+                labPackageId: labPkg?._id || null,
+                testCode: masterTest?.testCode || null,
+                mainCategory: labTest?.mainCategory || labPkg?.mainCategory || masterTest?.mainCategory || masterPkg?.mainCategory || null,
+                sampleType: labTest?.sampleType || masterTest?.sampleType || (labPkg?.sampleTypes?.[0] || masterPkg?.sampleTypes?.[0]) || null,
+                reportTime: labTest?.reportTime || labPkg?.reportTime || masterPkg?.reportTime || null,
+                pretestPreparation: masterTest?.pretestPreparation || null
+            };
+        });
+
+        return {
+            ...doc,
+            requestedTests: enrichedTests,
+            requestedTestsCount: enrichedTests.length,
+            tests: enrichedTests // Alias so frontend works whether it reads 'requestedTests' or 'tests'
+        };
+    });
+
+    return isArray ? enrichedDocs : enrichedDocs[0];
+};
+
 // 1. GET PENDING REQUESTS FOR LAB (Dashboard View)
+// @route   GET /provider/labs/prescription-request/list
 const getProviderLabPrescriptionRequests = async (req, res) => {
     try {
         const labId = req.user.id;
         const { status } = req.query;
 
         let query = { labId };
-        if (status) query.status = status;
+        if (status && status !== 'All') {
+            query.status = status;
+        }
 
         const requests = await LabPrescriptionRequest.find(query)
             .populate('userId', 'name phone email')
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1 })
+            .lean();
+
+        const enrichedRequests = await enrichPrescriptionRequests(requests, labId);
 
         res.json({
             success: true,
-            count: requests.length,
-            data: requests
+            count: enrichedRequests.length,
+            data: enrichedRequests
         });
     } catch (error) {
+        console.error("getProviderLabPrescriptionRequests Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
 
 // 2. GET SINGLE REQUEST DETAILS (For Review)
+// @route   GET /provider/labs/prescription-request/details/:requestId
 const getProviderLabPrescriptionRequestDetails = async (req, res) => {
     try {
         const { requestId } = req.params;
         const labId = req.user.id;
 
-        // 🚨 FIXED: Hybrid query safely supports both Mongoose _id and custom REQ-LAB string
-        const isObjectId = mongoose.Types.ObjectId.isValid(requestId);
-        const query = { labId };
-        if (isObjectId) query._id = requestId;
-        else query.requestId = requestId;
+        const cleanId = String(requestId).trim();
+        const isObjectId = mongoose.Types.ObjectId.isValid(cleanId);
+        const query = {
+            labId,
+            ...(isObjectId ? { $or: [{ _id: cleanId }, { requestId: cleanId }] } : { requestId: cleanId })
+        };
 
         const request = await LabPrescriptionRequest.findOne(query)
-            .populate('userId', 'name phone email gender age');
+            .populate('userId', 'name phone email gender age')
+            .lean();
 
         if (!request) {
             return res.status(404).json({ success: false, message: "Request details not found" });
         }
 
+        const enrichedRequest = await enrichPrescriptionRequests(request, labId);
+
         res.json({
             success: true,
-            data: request
+            data: enrichedRequest
         });
     } catch (error) {
+        console.error("getProviderLabPrescriptionRequestDetails Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
-// 3. START PRESCRIPTION REVIEW (Locks status to 'Reviewing' with Hybrid Query)
+// 3. START PRESCRIPTION REVIEW (Locks status to 'Reviewing')
+// @route   POST /provider/labs/prescription-request/start-review/:requestId
 const startLabPrescriptionReview = async (req, res) => {
     try {
         const { requestId } = req.params;
         const labId = req.user.id;
 
-        // 🚨 FIXED: Hybrid query support
-        const isObjectId = mongoose.Types.ObjectId.isValid(requestId);
-        const query = { labId };
-        if (isObjectId) query._id = requestId;
-        else query.requestId = requestId;
+        const cleanId = String(requestId).trim();
+        const isObjectId = mongoose.Types.ObjectId.isValid(cleanId);
+        const query = {
+            labId,
+            ...(isObjectId ? { $or: [{ _id: cleanId }, { requestId: cleanId }] } : { requestId: cleanId })
+        };
 
-        const request = await LabPrescriptionRequest.findOne(query);
+        const request = await LabPrescriptionRequest.findOne(query).populate('userId', 'name phone email gender age');
         if (!request) {
             return res.status(404).json({ success: false, message: "Request not found" });
         }
@@ -1167,12 +1297,15 @@ const startLabPrescriptionReview = async (req, res) => {
             await request.save();
         }
 
+        const enrichedRequest = await enrichPrescriptionRequests(request.toObject(), labId);
+
         res.json({
             success: true,
             message: "Prescription review started successfully",
-            data: request
+            data: enrichedRequest
         });
     } catch (error) {
+        console.error("startLabPrescriptionReview Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1187,16 +1320,15 @@ const submitLabReviewBill = async (req, res) => {
         const { items, deliveryCharge } = req.body;
 
         if (!requestId || String(requestId).trim() === "") {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Prescription requestId parameter is required in URL." 
+            return res.status(400).json({
+                success: false,
+                message: "Prescription requestId parameter is required in URL."
             });
         }
 
         const cleanRequestId = String(requestId).trim();
         const isObjectId = mongoose.isValidObjectId(cleanRequestId);
 
-        // 🚨 DUAL LOOKUP FIX: Searches by both MongoDB _id and custom requestId string
         const requestQuery = {
             labId,
             $or: [
@@ -1213,7 +1345,6 @@ const submitLabReviewBill = async (req, res) => {
             });
         }
 
-        // Status Guard
         if (request.status === 'Paid') {
             return res.status(400).json({
                 success: false,
@@ -1228,19 +1359,18 @@ const submitLabReviewBill = async (req, res) => {
             });
         }
 
-        // Multi-key fallback for frontend payload
         const rawItems = items || req.body.tests || req.body.requestedTests;
         let parsedItems = [];
         if (typeof rawItems === 'string') {
-            try { parsedItems = JSON.parse(rawItems); } catch(e) { parsedItems = []; }
+            try { parsedItems = JSON.parse(rawItems); } catch (e) { parsedItems = []; }
         } else if (Array.isArray(rawItems)) {
             parsedItems = rawItems;
         }
 
         if (!parsedItems || parsedItems.length === 0) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Please provide valid test items in 'items' array with at least one test." 
+            return res.status(400).json({
+                success: false,
+                message: "Please provide valid test items in 'items' array with at least one test."
             });
         }
 
@@ -1249,13 +1379,41 @@ const submitLabReviewBill = async (req, res) => {
 
         for (const item of parsedItems) {
             const qty = Number(item.quantity || 1);
-            const price = Number(item.pricePerUnit || item.price || 0);
+            let price = Number(item.pricePerUnit ?? item.price ?? 0);
+            let mrp = Number(item.mrp ?? item.amount ?? price);
+            const itemName = String(item.name || item.testName || item.packageName || "Diagnostic Test").trim();
+
+            // Auto-lookup Lab's price if price was omitted or 0
+            if (!price || price <= 0) {
+                const candidateId = item.testId || item.packageId || item.masterId || item.id;
+                if (candidateId && mongoose.isValidObjectId(candidateId)) {
+                    const labT = await LabTest.findOne({
+                        labId,
+                        $or: [{ _id: candidateId }, { masterTestId: candidateId }]
+                    }).select('discountPrice amount').lean();
+
+                    if (labT) {
+                        price = Number(labT.discountPrice ?? labT.amount ?? 0);
+                        mrp = Number(labT.amount ?? price);
+                    } else {
+                        const labP = await LabPackage.findOne({
+                            labId,
+                            $or: [{ _id: candidateId }, { masterPackageId: candidateId }]
+                        }).select('offerPrice mrp').lean();
+                        if (labP) {
+                            price = Number(labP.offerPrice ?? labP.mrp ?? 0);
+                            mrp = Number(labP.mrp ?? price);
+                        }
+                    }
+                }
+            }
+
             const subtotal = price * qty;
             itemTotal += subtotal;
 
             verifiedItems.push({
-                name: item.name || "Diagnostic Test",
-                mrp: Number(item.mrp || price),
+                name: itemName,
+                mrp: mrp || price,
                 pricePerUnit: price,
                 quantity: qty,
                 totalPrice: subtotal
@@ -1277,7 +1435,6 @@ const submitLabReviewBill = async (req, res) => {
         const testNames = verifiedItems.map(i => i.name).slice(0, 3).join(', ');
         const testsSummary = verifiedItems.length > 3 ? `${testNames} +${verifiedItems.length - 3} more` : testNames;
 
-        // 🔔 Patient Notification
         if (request.userId) {
             try {
                 await sendPushNotification(
@@ -1285,11 +1442,11 @@ const submitLabReviewBill = async (req, res) => {
                     'user',
                     `🧾 Lab Quotation Ready: ₹${Math.round(totalAmount)} (${labName})`,
                     `${labName} has generated your lab tests bill #${request.requestId} for [${testsSummary}]. Total bill is ₹${Math.round(totalAmount)}. Tap to review & pay.`,
-                    { 
+                    {
                         type: 'PRESCRIPTION_BILL_GENERATED',
                         serviceType: 'Lab',
-                        requestId: String(request.requestId), 
-                        id: String(request._id), 
+                        requestId: String(request.requestId),
+                        id: String(request._id),
                         totalAmount: String(Math.round(totalAmount)),
                         vendorName: String(labName),
                         itemCount: String(verifiedItems.length),
@@ -1303,10 +1460,12 @@ const submitLabReviewBill = async (req, res) => {
             }
         }
 
+        const enrichedRequest = await enrichPrescriptionRequests(request.toObject(), labId);
+
         res.status(200).json({
             success: true,
             message: "Lab bill generated successfully and notification dispatched to patient.",
-            data: request
+            data: enrichedRequest
         });
 
     } catch (error) {
@@ -1328,11 +1487,11 @@ const rejectLabPrescriptionRequest = async (req, res) => {
             return res.status(400).json({ success: false, message: "requestId parameter is required." });
         }
 
-        // Support lookup by custom requestId (e.g. HK-LREQ-XXXX) or MongoDB ObjectId
-        const isObjectId = mongoose.isValidObjectId(requestId);
+        const cleanId = String(requestId).trim();
+        const isObjectId = mongoose.isValidObjectId(cleanId);
         const query = {
             labId,
-            ...(isObjectId ? { $or: [{ _id: requestId }, { requestId: String(requestId).trim() }] } : { requestId: String(requestId).trim() })
+            ...(isObjectId ? { $or: [{ _id: cleanId }, { requestId: cleanId }] } : { requestId: cleanId })
         };
 
         const request = await LabPrescriptionRequest.findOne(query);
@@ -1341,25 +1500,23 @@ const rejectLabPrescriptionRequest = async (req, res) => {
         }
 
         if (request.status === 'Paid') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Cannot reject. This prescription has already been paid and converted into a confirmed lab booking." 
+            return res.status(400).json({
+                success: false,
+                message: "Cannot reject. This prescription has already been paid and converted into a confirmed lab booking."
             });
         }
 
         if (request.status === 'Rejected') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "This prescription request has already been marked as Rejected." 
+            return res.status(400).json({
+                success: false,
+                message: "This prescription request has already been marked as Rejected."
             });
         }
 
-        // 🚨 CRITICAL STATE TRANSITION: Marking status as 'Rejected' automatically frees the time slot in getLabSlots engine
         request.status = 'Rejected';
         request.rejectReason = reason ? String(reason).trim() : "Prescription verification check failed / Reagents out of stock.";
         await request.save();
 
-        // Send Real-time Push Notification to Patient
         if (request.userId) {
             try {
                 await sendPushNotification(
@@ -1374,12 +1531,14 @@ const rejectLabPrescriptionRequest = async (req, res) => {
             }
         }
 
+        const enrichedRequest = await enrichPrescriptionRequests(request.toObject(), labId);
+
         res.status(200).json({
             success: true,
             message: "Prescription request has been rejected successfully. The booked time slot is now released and free for other users.",
             requestId: request.requestId,
             rejectReason: request.rejectReason,
-            data: request
+            data: enrichedRequest
         });
 
     } catch (error) {
