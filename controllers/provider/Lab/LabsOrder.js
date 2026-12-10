@@ -1,5 +1,6 @@
 // controllers/provider/Lab/LabsOrder.js
 const LabBooking = require('../../../models/LabBooking');
+const Appointment = require('../../../models/Appointment');
 const Wallet = require('../../../models/Wallet');
 const MasterReportTemplate = require('../../../models/MasterReportTemplate');
 const LabPrescriptionRequest = require('../../../models/LabPrescriptionRequest'); 
@@ -244,72 +245,292 @@ const handleOrderAction = async (req, res) => {
     }
 };
 
-// 4. ASSIGN PHLEBOTOMIST
+// Strict 24-char Hex ObjectId Checker (Prevents 12-char string BSON/CastError)
+const isStrictObjectId = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
+
+// SHARED HELPER: Resolves LabBooking (by _id / bookingId), Paid LabPrescriptionRequest (by _id / requestId),
+// OR Clinic Lab Doctor-Referred Appointment (for clinic-lab role)
+const resolveLabOrderForAssignment = async (orderId, user) => {
+    const cleanOrderId = String(orderId).trim();
+    const isObjId = isStrictObjectId(cleanOrderId);
+    const labObjectId = new mongoose.Types.ObjectId(user._id || user.id);
+
+    // 1. Direct LabBooking lookup (_id OR bookingId like "ORD-RX-D19A87")
+    let booking = await LabBooking.findOne({
+        labId: labObjectId,
+        ...(isObjId
+            ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanOrderId) }, { bookingId: cleanOrderId }] }
+            : { bookingId: cleanOrderId })
+    });
+
+    if (booking) {
+        return { sourceType: 'LabBooking', booking };
+    }
+
+    // 2. Fallback: LabPrescriptionRequest (_id OR requestId like "HK-LREQ-...")
+    const prescRequest = await LabPrescriptionRequest.findOne({
+        labId: labObjectId,
+        ...(isObjId
+            ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanOrderId) }, { requestId: cleanOrderId }] }
+            : { requestId: cleanOrderId })
+    }).lean();
+
+    if (prescRequest) {
+        if (prescRequest.status !== 'Paid') {
+            return {
+                sourceType: 'UnpaidPrescription',
+                prescRequest
+            };
+        }
+
+        booking = await LabBooking.findOne({
+            userId: prescRequest.userId,
+            labId: labObjectId,
+            bookingType: 'Prescription-Based',
+            appointmentDate: prescRequest.appointmentDate,
+            appointmentTime: prescRequest.appointmentTime,
+            createdAt: { $gte: prescRequest.createdAt }
+        }).sort({ createdAt: -1 });
+
+        if (!booking) {
+            booking = await LabBooking.findOne({
+                userId: prescRequest.userId,
+                labId: labObjectId,
+                bookingType: 'Prescription-Based',
+                createdAt: { $gte: prescRequest.createdAt }
+            }).sort({ createdAt: -1 });
+        }
+
+        if (booking) {
+            return { sourceType: 'LabBooking', booking };
+        }
+        return { sourceType: 'MissingConvertedBooking', prescRequest };
+    }
+
+    // 3. Fallback for Clinic Lab: Doctor-referred Appointment (clinicLabReferral)
+    const isClinicLab = user.role === 'clinic-lab' || Boolean(user.isClinic) || Boolean(user.clinicId);
+    if (isClinicLab) {
+        const apptScopeConditions = [{ 'clinicLabReferral.labId': labObjectId }];
+        if (user.clinicId && isStrictObjectId(String(user.clinicId))) {
+            apptScopeConditions.push({ clinicId: new mongoose.Types.ObjectId(user.clinicId) });
+        }
+
+        const appointment = await Appointment.findOne({
+            $and: [
+                { $or: apptScopeConditions },
+                { 'clinicLabReferral.status': { $ne: 'None' } },
+                isObjId
+                    ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanOrderId) }, { bookingId: cleanOrderId }] }
+                    : { bookingId: cleanOrderId }
+            ]
+        });
+
+        if (appointment) {
+            return { sourceType: 'ClinicAppointmentReferral', appointment };
+        }
+    }
+
+    return { sourceType: 'NotFound' };
+};
+
+// 4. ASSIGN PHLEBOTOMIST (Works for BOTH Lab & Clinic-Lab, Direct + Prescription + Clinic Referral Orders)
+// @route   PATCH /provider/labs/assign-staff/:orderId
+// @access  Private (Lab / clinic-lab)
 const assignStaff = async (req, res) => {
     try {
-        const { phlebotomistId } = req.body;
-        const { orderId } = req.params;
-        const labId = req.user.id;
-
-        if (!phlebotomistId || !orderId) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Phlebotomist ID and Order ID are required." 
+        // Role guard: Allow both Standalone Lab & Clinic Lab
+        if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: `Access Denied: Only Lab or Clinic Lab accounts can assign phlebotomists.`
             });
         }
 
-        const phlebotomistObjectId = new mongoose.Types.ObjectId(phlebotomistId);
-        const labObjectId = new mongoose.Types.ObjectId(labId);
-        const orderObjectId = new mongoose.Types.ObjectId(orderId);
+        const targetPhlebotomistId = req.body.phlebotomistId || req.body.newPhlebotomistId || req.body.driverId;
+        const { orderId } = req.params;
+        const labObjectId = new mongoose.Types.ObjectId(req.user._id || req.user.id);
 
-        const driver = await Driver.findOne({ 
-            _id: phlebotomistObjectId, 
-            vendorId: labObjectId,
+        if (!targetPhlebotomistId || !orderId) {
+            return res.status(400).json({
+                success: false,
+                message: "Phlebotomist ID and Order ID are required."
+            });
+        }
+
+        if (!isStrictObjectId(String(targetPhlebotomistId))) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid Phlebotomist ID format."
+            });
+        }
+
+        const phlebotomistObjectId = new mongoose.Types.ObjectId(String(targetPhlebotomistId).trim());
+
+        // Support drivers registered under Lab _id OR parent Clinic _id (for clinic-lab)
+        const allowedVendorIds = [labObjectId];
+        if (req.user.clinicId && isStrictObjectId(String(req.user.clinicId))) {
+            allowedVendorIds.push(new mongoose.Types.ObjectId(String(req.user.clinicId)));
+        }
+
+        const driver = await Driver.findOne({
+            _id: phlebotomistObjectId,
+            vendorId: { $in: allowedVendorIds },
             vendorType: 'Lab'
         });
 
-        if (!driver || driver.status === 'Offline') {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Phlebotomist not found or is currently Offline." 
+        if (!driver || driver.status === 'Offline' || driver.isActive === false) {
+            return res.status(400).json({
+                success: false,
+                message: "Phlebotomist not found or is currently Offline."
             });
         }
 
-        const booking = await LabBooking.findOneAndUpdate(
-            { _id: orderObjectId, labId: labObjectId },
-            { 
-                $set: {
-                    phlebotomistId: phlebotomistObjectId, 
-                    status: 'Phlebotomist Assigned' 
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot assign phlebotomist yet. Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
+            });
+        }
+
+        if (resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({
+                success: false,
+                message: `Converted LabBooking for prescription #${resolved.prescRequest.requestId} was not found.`
+            });
+        }
+
+        if (resolved.sourceType === 'NotFound') {
+            return res.status(404).json({ success: false, message: "Order not found" });
+        }
+
+        // --- CASE A: Clinic Lab Doctor-Referred Appointment ---
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+
+            if (['Cancelled', 'Report-Ready'].includes(appt.clinicLabReferral?.status)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot assign phlebotomist. Referral status is already '${appt.clinicLabReferral.status}'.`
+                });
+            }
+
+            const oldDriverId = appt.clinicLabReferral.phlebotomistId;
+
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || labObjectId;
+            appt.clinicLabReferral.phlebotomistId = phlebotomistObjectId;
+            if (!appt.clinicLabReferral.collectionType) {
+                appt.clinicLabReferral.collectionType = 'homeCollection';
+            }
+            if (!appt.clinicLabReferral.collectionMode) {
+                appt.clinicLabReferral.collectionMode = 'Scheduled-Later';
+            }
+            if (!appt.clinicLabReferral.homeCollectionTracking) {
+                appt.clinicLabReferral.homeCollectionTracking = {};
+            }
+            appt.clinicLabReferral.homeCollectionTracking.status = 'Assigned';
+            appt.clinicLabReferral.homeCollectionTracking.assignedAt = new Date();
+            if (!appt.clinicLabReferral.homeCollectionTracking.otp) {
+                appt.clinicLabReferral.homeCollectionTracking.otp = String(Math.floor(1000 + Math.random() * 9000));
+            }
+
+            await appt.save();
+            await Driver.findByIdAndUpdate(phlebotomistObjectId, { $set: { status: 'Busy' } });
+
+            if (oldDriverId && String(oldDriverId) !== String(phlebotomistObjectId)) {
+                const activeOld = await LabBooking.countDocuments({
+                    phlebotomistId: oldDriverId,
+                    status: { $in: ['Phlebotomist Assigned', 'Arrived', 'Sample Collected', 'Sample on the way to lab'] }
+                });
+                if (activeOld === 0) {
+                    await Driver.findByIdAndUpdate(oldDriverId, { $set: { status: 'Available' } });
                 }
-            },
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: `Phlebotomist ${driver.name} assigned successfully for clinic referral #${appt.bookingId}.`,
+                data: appt
+            });
+        }
+
+        // --- CASE B: Standard / Prescription LabBooking ---
+        const booking = resolved.booking;
+
+        if (['Cancelled', 'Completed', 'No-Show'].includes(booking.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot assign phlebotomist. Order #${booking.bookingId} is already '${booking.status}'.`
+            });
+        }
+
+        const oldPhlebotomistId = booking.phlebotomistId;
+
+        const updateFields = {
+            phlebotomistId: phlebotomistObjectId,
+            status: 'Phlebotomist Assigned'
+        };
+
+        if (!booking.tracking || !booking.tracking.otp) {
+            updateFields['tracking.otp'] = Math.floor(100000 + Math.random() * 900000).toString();
+        }
+
+        const updateQuery = { $set: updateFields };
+        if (oldPhlebotomistId && String(oldPhlebotomistId) !== String(phlebotomistObjectId)) {
+            updateQuery.$addToSet = { rejectedBy: oldPhlebotomistId };
+        }
+
+        const updatedBooking = await LabBooking.findByIdAndUpdate(
+            booking._id,
+            updateQuery,
             { new: true }
         );
 
-        if (!booking) return res.status(404).json({ success: false, message: "Order not found" });
-
         await Driver.findByIdAndUpdate(phlebotomistObjectId, { $set: { status: 'Busy' } });
 
-        // 🚨 FCM PUSH NOTIFICATION: Alert Driver on New Task
-        await sendPushNotification(
-            phlebotomistId,
-            'driver',
-            "New Lab Sample Collection Assigned!",
-            `You have been assigned order #${booking.bookingId}. Tap to view details.`,
-            { orderId: booking._id.toString(), type: 'lab_collection_task' }
-        );
+        if (oldPhlebotomistId && String(oldPhlebotomistId) !== String(phlebotomistObjectId)) {
+            const activeBookingsForOldDriver = await LabBooking.countDocuments({
+                phlebotomistId: oldPhlebotomistId,
+                status: { $in: ['Phlebotomist Assigned', 'Arrived', 'Sample Collected', 'Sample on the way to lab'] }
+            });
+            if (activeBookingsForOldDriver === 0) {
+                await Driver.findByIdAndUpdate(oldPhlebotomistId, { $set: { status: 'Available' } });
+            }
+        }
 
-        res.json({ 
-            success: true, 
-            message: "Phlebotomist assigned successfully", 
-            data: booking 
+        try {
+            await sendPushNotification(
+                phlebotomistObjectId,
+                'driver',
+                "New Lab Sample Collection Assigned!",
+                `You have been assigned order #${updatedBooking.bookingId}. Tap to view details.`,
+                { orderId: updatedBooking._id.toString(), bookingId: updatedBooking.bookingId, type: 'lab_collection_task' }
+            );
+        } catch (e) {}
+
+        if (updatedBooking.userId) {
+            try {
+                await sendPushNotification(
+                    updatedBooking.userId,
+                    'user',
+                    "Phlebotomist Assigned! 🩺",
+                    `${driver.name} has been assigned for your lab order #${updatedBooking.bookingId}.`,
+                    { orderId: updatedBooking._id.toString(), bookingId: updatedBooking.bookingId, type: 'phlebotomist_assigned' }
+                );
+            } catch (e) {}
+        }
+
+        res.status(200).json({
+            success: true,
+            message: "Phlebotomist assigned successfully",
+            data: updatedBooking
         });
-
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+    } catch (error) {
+        console.error("assignStaff Error:", error);
+        res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // @desc    Lab Provider updates test progress status ('Sample Delivered to Lab', 'Testing', 'Report Generated')
 // @route   PATCH /provider/labs/update-progress/:orderId
 // @access  Private (Lab)
@@ -1212,12 +1433,21 @@ const enrichPrescriptionRequests = async (requestsList, labId) => {
 
 // 1. GET PENDING REQUESTS FOR LAB (Dashboard View)
 // @route   GET /provider/labs/prescription-request/list
+// @access  Private (Lab / clinic-lab)
 const getProviderLabPrescriptionRequests = async (req, res) => {
     try {
-        const labId = req.user.id;
+        // Guard: Ensure token belongs to a Lab / clinic-lab account (not Pharmacy/Food)
+        if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: `Access Denied: This token belongs to '${req.user.role}'. Please login with a Lab account.`
+            });
+        }
+
+        const labId = new mongoose.Types.ObjectId(req.user._id || req.user.id);
         const { status } = req.query;
 
-        let query = { labId };
+        const query = { labId };
         if (status && status !== 'All') {
             query.status = status;
         }
@@ -1231,6 +1461,7 @@ const getProviderLabPrescriptionRequests = async (req, res) => {
 
         res.json({
             success: true,
+            labId: String(labId), // 👈 Shows which Lab ID this token belongs to
             count: enrichedRequests.length,
             data: enrichedRequests
         });
@@ -1240,8 +1471,9 @@ const getProviderLabPrescriptionRequests = async (req, res) => {
     }
 };
 
-// 2. GET SINGLE REQUEST DETAILS (For Review)
+// 2. GET SINGLE REQUEST DETAILS (Supports LabPrescriptionRequest ID + LabBooking ID + Driver Details)
 // @route   GET /provider/labs/prescription-request/details/:requestId
+// @access  Private (Lab Provider)
 const getProviderLabPrescriptionRequestDetails = async (req, res) => {
     try {
         const { requestId } = req.params;
@@ -1254,19 +1486,136 @@ const getProviderLabPrescriptionRequestDetails = async (req, res) => {
             ...(isObjectId ? { $or: [{ _id: cleanId }, { requestId: cleanId }] } : { requestId: cleanId })
         };
 
-        const request = await LabPrescriptionRequest.findOne(query)
+        let request = await LabPrescriptionRequest.findOne(query)
             .populate('userId', 'name phone email gender age')
             .lean();
 
+        let preMatchedBooking = null;
+
+        // 🚨 FALLBACK: Agar URL me LabBooking._id ya bookingId (ORD-RX-...) pass kiya gaya ho
         if (!request) {
-            return res.status(404).json({ success: false, message: "Request details not found" });
+            preMatchedBooking = await LabBooking.findOne({
+                labId,
+                bookingType: 'Prescription-Based',
+                ...(isObjectId ? { $or: [{ _id: cleanId }, { bookingId: cleanId }] } : { bookingId: cleanId })
+            })
+                .populate('phlebotomistId', 'name phone alternateNumber username profilePic vehicleNumber vehicleType status isOnline location')
+                .lean();
+
+            if (preMatchedBooking) {
+                request = await LabPrescriptionRequest.findOne({
+                    labId,
+                    userId: preMatchedBooking.userId,
+                    appointmentDate: preMatchedBooking.appointmentDate,
+                    appointmentTime: preMatchedBooking.appointmentTime,
+                    createdAt: { $lte: preMatchedBooking.createdAt }
+                })
+                    .populate('userId', 'name phone email gender age')
+                    .sort({ createdAt: -1 })
+                    .lean();
+
+                if (!request) {
+                    request = await LabPrescriptionRequest.findOne({
+                        labId,
+                        userId: preMatchedBooking.userId,
+                        createdAt: { $lte: preMatchedBooking.createdAt }
+                    })
+                        .populate('userId', 'name phone email gender age')
+                        .sort({ createdAt: -1 })
+                        .lean();
+                }
+            }
         }
 
+        if (!request) {
+            return res.status(404).json({
+                success: false,
+                message: "Request details not found for this Lab. Please verify requestId and Lab login token."
+            });
+        }
+
+        // 1. Enrich requestedTests with Master & Lab Inventory info
         const enrichedRequest = await enrichPrescriptionRequests(request, labId);
+
+        // 2. Fetch linked LabBooking + Assigned Driver/Phlebotomist details
+        let convertedBooking = null;
+        let driverDetails = null;
+        let bookingDoc = preMatchedBooking;
+
+        if (!bookingDoc && (request.status === 'Paid' || request.status === 'Pending Payment')) {
+            const targetUserId = request.userId?._id || request.userId;
+
+            bookingDoc = await LabBooking.findOne({
+                userId: targetUserId,
+                labId,
+                bookingType: 'Prescription-Based',
+                appointmentDate: request.appointmentDate,
+                appointmentTime: request.appointmentTime,
+                createdAt: { $gte: request.createdAt }
+            })
+                .populate('phlebotomistId', 'name phone alternateNumber username profilePic vehicleNumber vehicleType status isOnline location')
+                .sort({ createdAt: -1 })
+                .lean();
+
+            if (!bookingDoc) {
+                bookingDoc = await LabBooking.findOne({
+                    userId: targetUserId,
+                    labId,
+                    bookingType: 'Prescription-Based',
+                    createdAt: { $gte: request.createdAt }
+                })
+                    .populate('phlebotomistId', 'name phone alternateNumber username profilePic vehicleNumber vehicleType status isOnline location')
+                    .sort({ createdAt: -1 })
+                    .lean();
+            }
+        }
+
+        if (bookingDoc) {
+            if (bookingDoc.phlebotomistId) {
+                driverDetails = {
+                    _id: bookingDoc.phlebotomistId._id,
+                    name: bookingDoc.phlebotomistId.name,
+                    phone: bookingDoc.phlebotomistId.phone,
+                    alternateNumber: bookingDoc.phlebotomistId.alternateNumber || null,
+                    username: bookingDoc.phlebotomistId.username || null,
+                    profilePic: bookingDoc.phlebotomistId.profilePic || null,
+                    vehicleNumber: bookingDoc.phlebotomistId.vehicleNumber || null,
+                    vehicleType: bookingDoc.phlebotomistId.vehicleType || null,
+                    status: bookingDoc.phlebotomistId.status || null,
+                    isOnline: bookingDoc.phlebotomistId.isOnline ?? true,
+                    location: bookingDoc.phlebotomistId.location || { lat: 0, lng: 0 }
+                };
+            }
+
+            convertedBooking = {
+                _id: bookingDoc._id,
+                bookingId: bookingDoc.bookingId,
+                status: bookingDoc.status,
+                paymentMethod: bookingDoc.paymentMethod,
+                paymentStatus: bookingDoc.paymentStatus,
+                pickupOtp: bookingDoc.tracking?.otp || null,
+                reportFile: bookingDoc.reportFile || null,
+                patientReports: bookingDoc.patientReports || [],
+                timestamps: {
+                    startedAt: bookingDoc.startedAt || null,
+                    arrivedAt: bookingDoc.arrivedAt || null,
+                    collectedAt: bookingDoc.collectedAt || null,
+                    sampleTransitStartedAt: bookingDoc.sampleTransitStartedAt || null,
+                    sampleDeliveredToLabAt: bookingDoc.sampleDeliveredToLabAt || null,
+                    depositedAt: bookingDoc.depositedAt || null
+                }
+            };
+        }
 
         res.json({
             success: true,
-            data: enrichedRequest
+            data: {
+                ...enrichedRequest,
+                isDriverAssigned: Boolean(driverDetails),
+                driver: driverDetails,
+                phlebotomist: driverDetails,
+                convertedBooking
+            }
         });
     } catch (error) {
         console.error("getProviderLabPrescriptionRequestDetails Error:", error);
@@ -1585,162 +1934,158 @@ const getAvailablePhlebotomists = async (req, res) => {
 
 };
 
-// 3. RE-ASSIGN PHLEBOTOMIST (Change Existing Driver)
-// Endpoint: PATCH /provider/labs/reassign-staff/:orderId
+// 3. RE-ASSIGN PHLEBOTOMIST (Supports BOTH Lab & Clinic-Lab + _id / ORD-RX-... / HK-LREQ-...)
+// @route   PATCH /provider/labs/reassign-staff/:orderId
+// @access  Private (Lab / clinic-lab)
 const reassignDriverStaff = async (req, res) => {
-
     try {
+        if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: `Access Denied: Only Lab or Clinic Lab accounts can reassign phlebotomists.`
+            });
+        }
 
         const { orderId } = req.params;
+        const targetNewPhlebotomistId = req.body.newPhlebotomistId || req.body.phlebotomistId || req.body.driverId;
+        const labObjectId = new mongoose.Types.ObjectId(req.user._id || req.user.id);
 
-        const { newPhlebotomistId } = req.body;
-
-        const labId = req.user.id;
- 
-        if (!newPhlebotomistId) {
-
-            return res.status(400).json({ 
-
-                success: false, 
-
-                message: "New Phlebotomist ID is required for re-assignment." 
-
+        if (!targetNewPhlebotomistId || !isStrictObjectId(String(targetNewPhlebotomistId))) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid New Phlebotomist ID is required for re-assignment."
             });
-
         }
- 
-        // 1. Find the current booking
 
-        const booking = await LabBooking.findOne({ _id: orderId, labId });
+        const newDriverObjectId = new mongoose.Types.ObjectId(String(targetNewPhlebotomistId).trim());
 
-        if (!booking) {
+        // Resolve order safely without ObjectId CastError
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
 
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Payment must be completed first.`
+            });
+        }
+
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
             return res.status(404).json({ success: false, message: "Booking not found." });
-
         }
- 
-        const oldPhlebotomistId = booking.phlebotomistId;
- 
-        // Security check: Agar same driver ko re-assign karne ki koshish ki jaye
 
-        if (oldPhlebotomistId && String(oldPhlebotomistId) === String(newPhlebotomistId)) {
-
-            return res.status(400).json({ 
-
-                success: false, 
-
-                message: "This phlebotomist is already assigned to this booking." 
-
-            });
-
+        // Verify new driver (Lab OR Clinic-Lab scope)
+        const allowedVendorIds = [labObjectId];
+        if (req.user.clinicId && isStrictObjectId(String(req.user.clinicId))) {
+            allowedVendorIds.push(new mongoose.Types.ObjectId(String(req.user.clinicId)));
         }
- 
-        // 2. Naye phlebotomist ki verification
 
-        const newDriver = await Driver.findOne({ _id: newPhlebotomistId, vendorId: labId });
+        const newDriver = await Driver.findOne({
+            _id: newDriverObjectId,
+            vendorId: { $in: allowedVendorIds },
+            vendorType: 'Lab'
+        });
 
         if (!newDriver) {
-
             return res.status(404).json({ success: false, message: "New phlebotomist not found or unauthorized." });
-
         }
- 
-        if (newDriver.status === 'Offline') {
 
+        if (newDriver.status === 'Offline' || newDriver.isActive === false) {
             return res.status(400).json({ success: false, message: "New phlebotomist is offline." });
-
         }
- 
-        // 3. Database Updates tayyar karein
 
-        const updateFields = {
+        // Clinic Appointment Referral Reassign
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            const oldDriverId = appt.clinicLabReferral?.phlebotomistId;
 
-            phlebotomistId: newPhlebotomistId,
-
-            status: 'Phlebotomist Assigned',
-
-            // Reset tracking timestamps kyunki naya driver naye sire se shuru karega
-
-            startedAt: null,
-
-            arrivedAt: null,
-
-            collectedAt: null
-
-        };
- 
-        // Agar purana driver assign tha, toh use 'rejectedBy' history array me push karein
-
-        const updateQuery = {
-
-            $set: updateFields
-
-        };
- 
-        if (oldPhlebotomistId) {
-
-            updateQuery.$addToSet = { rejectedBy: oldPhlebotomistId };
-
-        }
- 
-        // 4. Booking update execute karein
-
-        const updatedBooking = await LabBooking.findByIdAndUpdate(
-
-            orderId,
-
-            updateQuery,
-
-            { new: true }
-
-        );
- 
-        // 5. Naye driver ko 'Busy' mark karein
-
-        newDriver.status = 'Busy';
-
-        await newDriver.save();
- 
-        // 6. Purane driver ka status manage karein
-
-        if (oldPhlebotomistId) {
-
-            // Check karein kya purane driver ke paas koi aur active booking abhi chal rahi hai
-
-            const activeBookingsForOldDriver = await LabBooking.countDocuments({
-
-                phlebotomistId: oldPhlebotomistId,
-
-                status: { $in: ['Phlebotomist Assigned', 'Sample Collected', 'Sample Deposited'] }
-
-            });
- 
-            // Agar koi active task nahi bacha, toh purane driver ko wapas 'Available' mark kar dein
-
-            if (activeBookingsForOldDriver === 0) {
-
-                await Driver.findByIdAndUpdate(oldPhlebotomistId, { status: 'Available' });
-
+            if (oldDriverId && String(oldDriverId) === String(newDriverObjectId)) {
+                return res.status(400).json({ success: false, message: "This phlebotomist is already assigned to this booking." });
             }
 
+            appt.clinicLabReferral.phlebotomistId = newDriverObjectId;
+            if (!appt.clinicLabReferral.homeCollectionTracking) appt.clinicLabReferral.homeCollectionTracking = {};
+            appt.clinicLabReferral.homeCollectionTracking.status = 'Assigned';
+            appt.clinicLabReferral.homeCollectionTracking.assignedAt = new Date();
+            appt.clinicLabReferral.homeCollectionTracking.startedAt = null;
+            appt.clinicLabReferral.homeCollectionTracking.arrivedAt = null;
+            appt.clinicLabReferral.homeCollectionTracking.collectedAt = null;
+
+            await appt.save();
+            await Driver.findByIdAndUpdate(newDriverObjectId, { $set: { status: 'Busy' } });
+
+            if (oldDriverId) {
+                const activeOld = await LabBooking.countDocuments({
+                    phlebotomistId: oldDriverId,
+                    status: { $in: ['Phlebotomist Assigned', 'Arrived', 'Sample Collected', 'Sample on the way to lab'] }
+                });
+                if (activeOld === 0) {
+                    await Driver.findByIdAndUpdate(oldDriverId, { $set: { status: 'Available' } });
+                }
+            }
+
+            return res.json({
+                success: true,
+                message: "Phlebotomist re-assigned successfully.",
+                data: appt
+            });
         }
- 
+
+        // Standard / Prescription LabBooking Reassign
+        const booking = resolved.booking;
+        const oldPhlebotomistId = booking.phlebotomistId;
+
+        if (oldPhlebotomistId && String(oldPhlebotomistId) === String(newDriverObjectId)) {
+            return res.status(400).json({
+                success: false,
+                message: "This phlebotomist is already assigned to this booking."
+            });
+        }
+
+        const updateFields = {
+            phlebotomistId: newDriverObjectId,
+            status: 'Phlebotomist Assigned',
+            startedAt: null,
+            arrivedAt: null,
+            collectedAt: null
+        };
+
+        if (!booking.tracking || !booking.tracking.otp) {
+            updateFields['tracking.otp'] = Math.floor(100000 + Math.random() * 900000).toString();
+        }
+
+        const updateQuery = { $set: updateFields };
+        if (oldPhlebotomistId) {
+            updateQuery.$addToSet = { rejectedBy: oldPhlebotomistId };
+        }
+
+        const updatedBooking = await LabBooking.findByIdAndUpdate(
+            booking._id,
+            updateQuery,
+            { new: true }
+        );
+
+        newDriver.status = 'Busy';
+        await newDriver.save();
+
+        if (oldPhlebotomistId) {
+            const activeBookingsForOldDriver = await LabBooking.countDocuments({
+                phlebotomistId: oldPhlebotomistId,
+                status: { $in: ['Phlebotomist Assigned', 'Arrived', 'Sample Collected', 'Sample on the way to lab'] }
+            });
+            if (activeBookingsForOldDriver === 0) {
+                await Driver.findByIdAndUpdate(oldPhlebotomistId, { status: 'Available' });
+            }
+        }
+
         res.json({
-
             success: true,
-
             message: "Phlebotomist re-assigned successfully.",
-
             data: updatedBooking
-
         });
- 
     } catch (error) {
-
+        console.error("reassignDriverStaff Error:", error);
         res.status(500).json({ success: false, message: error.message });
-
     }
-
 };
 
 // GET LIVE TRACKING DETAILS FOR MODAL POPUP

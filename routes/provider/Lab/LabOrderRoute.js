@@ -47,7 +47,7 @@ router.get('/order-details/:orderId', protect('provider'), getOrderDetails); // 
 router.patch('/order-action/:orderId', protect('provider'), handleOrderAction);
 
 // Assign staff / phlebotomist
-router.patch('/assign-staff/:orderId', protect('provider'), assignStaff);
+router.patch('/assign-staff/:orderId', protect(['lab', 'clinic-lab']), assignStaff);
 
 // Update testing status
 router.patch('/update-progress/:orderId', protect('provider'), updateProgressStatus);
@@ -101,11 +101,10 @@ router.post(
  
 router.get('/available-phlebotomists', protect('provider'), getAvailablePhlebotomists);
  
-// Assign staff / phlebotomist (First time)
-// router.patch('/assign-staff/:orderId', protect('provider'), assignDriverStaff);
+
  
 // Re-assign staff / phlebotomist (Changes driver and resets timestamps)
-router.patch('/reassign-staff/:orderId', protect('provider'), reassignDriverStaff);
+router.patch('/reassign-staff/:orderId', protect(['lab', 'clinic-lab']), reassignDriverStaff);
  
 // Get live tracking detail schema for modal popups
 router.get('/booking-tracking/:orderId', protect('provider'), getBookingTrackingDetails);
