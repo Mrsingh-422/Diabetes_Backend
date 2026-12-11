@@ -29,6 +29,7 @@ const Review = require('../../../models/Review'); // Import Review model for rat
 const ComboOffer = require('../../../models/PharmacyComboOffer'); // Import ComboOffer model
 const HsnMaster = require('../../../models/HsnMaster'); // Import HSN Master model
 const { isCodAllowed } = require('../../../utils/policyHelper');
+const {buildPharmacyInvoiceData,generatePharmacyInvoicePdfBuffer} = require('../../provider/Pharmacy/PharmacyOrders');
 
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay'); // 👈 Razorpay Helpers Imported
 const { sendPushNotification, notifyAdminsAndVendor } = require('../../../utils/notification'); // For Notifications
@@ -2938,7 +2939,7 @@ const getOrderHistory = async (req, res) => {
 };
 
 // =========================================================================
-// GET ORDER DETAILS (Full Info, Driver Details & Live Tracking Timeline History)
+// GET ORDER DETAILS (Full Info, Driver Details, Invoice Info & Live Tracking)
 // Endpoint: GET /user/pharmacy/order-details/:orderId  
 // =========================================================================
 const getOrderDetails = async (req, res) => {
@@ -3017,7 +3018,7 @@ const getOrderDetails = async (req, res) => {
             }
         } : null;
 
-        // 🌟 2. STEP-BY-STEP TRACKING TIMELINE HISTORY (For Frontend Stepper / Tracking UI)
+        // 🌟 2. STEP-BY-STEP TRACKING TIMELINE HISTORY
         const trackingTimeline = [
             {
                 step: 1,
@@ -3091,7 +3092,6 @@ const getOrderDetails = async (req, res) => {
             }
         ];
 
-        // Agar order Cancel ho gaya ho toh cancellation step append karein
         if (order.status === 'Cancelled') {
             trackingTimeline.push({
                 step: 7,
@@ -3105,7 +3105,7 @@ const getOrderDetails = async (req, res) => {
             });
         }
 
-        // 🌟 3. LIVE TRACKING QUICK SUMMARY (For Map, Progress Bar & Live Status Badge)
+        // 🌟 3. LIVE TRACKING QUICK SUMMARY
         const liveTracking = {
             currentStage: order.status === 'Delivered' 
                 ? 'DELIVERED' 
@@ -3179,6 +3179,14 @@ const getOrderDetails = async (req, res) => {
                     totalAmount: Number(order.billSummary?.totalAmount || 0)
                 },
 
+                // 🧾 ADDED: Invoice & Download Info
+                invoiceInfo: {
+                    invoiceNumber: order.invoiceDetails?.invoiceNumber || order.orderId,
+                    invoicePdfUrl: order.invoiceDetails?.pdfUrl || null,
+                    viewInvoiceApi: `/user/pharmacy/orders/invoice/${order.orderId}`,
+                    downloadInvoiceApi: `/user/pharmacy/orders/invoice/download/${order.orderId}`
+                },
+
                 pharmacy: {
                     id: order.pharmacyId?._id || null,
                     name: order.pharmacyId?.name || "Pharmacy Partner",
@@ -3190,7 +3198,7 @@ const getOrderDetails = async (req, res) => {
                     location: order.pharmacyId?.location || { lat: 0, lng: 0 }
                 },
 
-                // 🌟 Driver details exposed cleanly (accessible via both deliveryPartner and driver keys)
+                // 🌟 Driver details exposed cleanly
                 deliveryPartner: driverDetails,
                 driver: driverDetails,
 
@@ -3226,7 +3234,6 @@ const getOrderDetails = async (req, res) => {
         res.status(500).json({ success: false, message: error.message || "Internal Server Error" });
     }
 };
-
 // =========================================================================
 // GET LATEST ADDED MEDICINES (With Pagination 20 Per Page & Complete Details)
 // Endpoint: GET /user/pharmacy/latest-added-medicines?page=1&limit=20
@@ -5324,7 +5331,66 @@ const retryPharmacyPayment = async (req, res) => {
     }
 };
 
+// =========================================================================
+// 🧾 USER SIDE: VIEW ORDER BILL / TAX INVOICE (JSON + Pharmacy Signature)
+// Endpoint: GET /user/pharmacy/orders/invoice/:orderId
+// =========================================================================
+const getUserOrderInvoice = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const userId = req.user.id || req.user._id;
 
+        const invoiceData = await buildPharmacyInvoiceData(orderId, { userId });
+        if (!invoiceData) {
+            return res.status(404).json({
+                success: false,
+                message: "Invoice not found or you are not authorized to view this order's bill."
+            });
+        }
+
+        delete invoiceData.sellerPharmacy._signatureLocalPath;
+        invoiceData.downloadUrl = `/user/pharmacy/orders/invoice/download/${invoiceData.orderId}`;
+
+        return res.status(200).json({
+            success: true,
+            message: "Order invoice fetched successfully.",
+            data: invoiceData
+        });
+    } catch (error) {
+        console.error("getUserOrderInvoice Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 🧾 USER SIDE: DOWNLOAD ORDER BILL / TAX INVOICE PDF
+// Endpoint: GET /user/pharmacy/orders/invoice/download/:orderId
+// =========================================================================
+const downloadUserOrderInvoice = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const userId = req.user.id || req.user._id;
+
+        const invoiceData = await buildPharmacyInvoiceData(orderId, { userId });
+        if (!invoiceData) {
+            return res.status(404).json({
+                success: false,
+                message: "Invoice not found or you are not authorized to download this bill."
+            });
+        }
+
+        const pdfBuffer = await generatePharmacyInvoicePdfBuffer(invoiceData);
+        const safeFileName = `Invoice-${String(invoiceData.invoiceNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+        res.setHeader('Content-Length', pdfBuffer.length);
+        return res.send(pdfBuffer);
+    } catch (error) {
+        console.error("downloadUserOrderInvoice Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = {
     scanPrescription, getMedicineSuggestions,
     // getMedicineFullDetails,
@@ -5337,5 +5403,7 @@ module.exports = {
     getSimilarInStockMedicines,
     requestPharmacyOrderReturn,
     cancelReturnRequestByCustomer,
-    retryPharmacyPayment
+    retryPharmacyPayment,
+    getUserOrderInvoice,
+    downloadUserOrderInvoice
 };

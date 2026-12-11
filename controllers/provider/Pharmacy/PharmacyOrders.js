@@ -1,10 +1,13 @@
 // /provider/Pharmacy/PharmacyOrders.js
 const PharmacyBooking = require('../../../models/PharmacyBooking');
-
 const Driver = require('../../../models/Driver');
 const PharmacyPrescriptionRequest = require("../../../models/PharmacyPrescriptionRequest");
 const mongoose = require('mongoose');
 const Medicine = require('../../../models/Medicine');
+const fs = require('fs');
+const path = require('path');
+const PDFDocument = require('pdfkit');
+const { createRazorpayQRCode, fetchRazorpayQRCode } = require('../../../utils/razorpay');
 const moment = require('moment');
 const Wallet = require('../../../models/Wallet');
 const HsnMaster = require('../../../models/HsnMaster'); 
@@ -1097,168 +1100,533 @@ const rejectPrescriptionRequest = async (req, res) => {
 
 
 // =========================================================================
-// 🚀 NEW: TRACK ALL PHARMACY DRIVERS & THEIR LIVE ACTIVE ORDERS
-// Endpoint: GET /provider/pharmacy/orders/track-drivers
-const trackPharmacyDrivers = async (req, res) => {
+// 1. SCREENSHOT 1: GET UNASSIGNED ORDERS & FLEET TABS (Pharmacy Fleet Screen)
+// Endpoint: GET /provider/pharmacy/orders/unassigned-orders?tab=assign_delivery&page=1&limit=20&search=...
+// =========================================================================
+const getUnassignedDriverOrders = async (req, res) => {
     try {
-        const pharmacyId = req.user.id;
+        const pharmacyId = new mongoose.Types.ObjectId(req.user.id || req.user._id);
+        const { tab = 'assign_delivery', search = '', page = 1, limit = 20 } = req.query;
 
-        // 🚨 HIDE SENSITIVE DRIVER DATA (Token, Aadhaar, Password)
-        const drivers = await Driver.find({ vendorId: pharmacyId })
-            .select('-token -aadhaarNumber -password -__v') // 👈 Sanitized for Vendor
-            .lean();
+        const pageNum = Math.max(1, parseInt(page) || 1);
+        const limitNum = Math.max(1, parseInt(limit) || 20);
+        const skip = (pageNum - 1) * limitNum;
 
-        const driversTrackingData = [];
+        // Orders eligible for driver assignment (No driver assigned yet, Home Delivery, Not Cancelled/Delivered/Unpaid Pending)
+        const unassignedOrderQuery = {
+            pharmacyId,
+            driverId: null,
+            collectionType: 'Home Delivery',
+            status: { $in: ['Placed', 'Packed', 'Shipped'] },
+            deliveryStatus: { $in: ['PendingAssignment', null] }
+        };
 
-        for (let driver of drivers) {
-            let currentActiveOrder = null;
+        if (search && search.trim() !== '') {
+            const cleanSearch = search.trim();
+            unassignedOrderQuery.$or = [
+                { orderId: { $regex: cleanSearch, $options: 'i' } },
+                { 'address.name': { $regex: cleanSearch, $options: 'i' } },
+                { 'address.phone': { $regex: cleanSearch, $options: 'i' } }
+            ];
+        }
 
-            if (driver.status === 'Busy') {
-                currentActiveOrder = await PharmacyBooking.findOne({
-                    pharmacyId,
-                    driverId: driver._id,
-                    status: { $in: ['Packed', 'Shipped', 'Accepted', 'OutForDelivery'] }
-                })
-                .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v') // 👈 Order sanitized
-                .populate('userId', 'name phone')
+        // Parallel Tab Counters (For Screenshot 1 top 3 tabs)
+        const [assignDeliveryCount, assignedDriversCount, unassignedDriversCount] = await Promise.all([
+            PharmacyBooking.countDocuments({
+                pharmacyId,
+                driverId: null,
+                collectionType: 'Home Delivery',
+                status: { $in: ['Placed', 'Packed', 'Shipped'] },
+                deliveryStatus: { $in: ['PendingAssignment', null] }
+            }),
+            Driver.countDocuments({ vendorId: pharmacyId, vendorType: 'Pharmacy', isActive: true, status: 'Busy' }),
+            Driver.countDocuments({ vendorId: pharmacyId, vendorType: 'Pharmacy', isActive: true, status: 'Available' })
+        ]);
+
+        const tabCounts = {
+            assignDeliveryCount,
+            assignedDriversCount,
+            unassignedDriversCount
+        };
+
+        // TAB B: ASSIGNED DRIVERS (Busy drivers)
+        if (tab === 'assigned_drivers') {
+            const assignedDrivers = await Driver.find({
+                vendorId: pharmacyId,
+                vendorType: 'Pharmacy',
+                isActive: true,
+                status: 'Busy'
+            })
+                .select('-token -aadhaarNumber -password -__v')
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(limitNum)
                 .lean();
-            }
 
-            driversTrackingData.push({
-                ...driver,
-                currentActiveOrder: currentActiveOrder || null
+            const enriched = await Promise.all(assignedDrivers.map(async (drv) => {
+                const activeOrder = await PharmacyBooking.findOne({
+                    pharmacyId,
+                    driverId: drv._id,
+                    status: { $nin: ['Cancelled'] }
+                })
+                    .select('orderId status deliveryStatus address userId billSummary createdAt')
+                    .populate('userId', 'name phone')
+                    .sort({ updatedAt: -1 })
+                    .lean();
+
+                return {
+                    ...drv,
+                    currentActiveOrder: activeOrder || null
+                };
+            }));
+
+            return res.status(200).json({
+                success: true,
+                tab,
+                tabCounts,
+                total: assignedDriversCount,
+                currentPage: pageNum,
+                totalPages: Math.ceil(assignedDriversCount / limitNum) || 1,
+                data: enriched
             });
         }
 
-        res.json({
+        // TAB C: UNASSIGNED DRIVERS (Available / Standby drivers)
+        if (tab === 'unassigned_drivers') {
+            const freeDrivers = await Driver.find({
+                vendorId: pharmacyId,
+                vendorType: 'Pharmacy',
+                isActive: true,
+                status: 'Available'
+            })
+                .select('-token -aadhaarNumber -password -__v')
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(limitNum)
+                .lean();
+
+            return res.status(200).json({
+                success: true,
+                tab,
+                tabCounts,
+                total: unassignedDriversCount,
+                currentPage: pageNum,
+                totalPages: Math.ceil(unassignedDriversCount / limitNum) || 1,
+                data: freeDrivers
+            });
+        }
+
+        // TAB A (Default): ASSIGN DELIVERY (Orders without driver)
+        const [total, orders] = await Promise.all([
+            PharmacyBooking.countDocuments(unassignedOrderQuery),
+            PharmacyBooking.find(unassignedOrderQuery)
+                .populate('userId', 'name phone email')
+                .sort({ isRapid: -1, createdAt: -1 }) // Rapid orders prioritized on top
+                .skip(skip)
+                .limit(limitNum)
+                .lean()
+        ]);
+
+        const formattedOrders = orders.map(order => {
+            const addr = order.address || {};
+            const customerName = (addr.name && String(addr.name).trim()) || order.userId?.name || "Customer";
+            const customerPhone = (addr.phone && String(addr.phone).trim()) || order.userId?.phone || "N/A";
+            const formattedAddress = [
+                addr.houseNo,
+                addr.address,
+                addr.sector,
+                addr.landmark,
+                addr.city,
+                addr.state,
+                addr.pincode
+            ].filter(v => v && String(v).trim() !== '').join(', ');
+
+            return {
+                _id: order._id,
+                orderId: order.orderId,
+                displayOrderId: `#${order.orderId}`,
+                orderType: order.orderType || 'General',
+                isRapid: Boolean(order.isRapid),
+                status: order.status,
+                deliveryStatus: order.deliveryStatus,
+                customerName,
+                phone: customerPhone,
+                deliveryAddress: formattedAddress || "Address not provided",
+                addressDetails: addr,
+                totalAmount: Number(order.billSummary?.totalAmount || 0),
+                paymentMethod: order.paymentMethod,
+                paymentStatus: order.paymentStatus,
+                itemsCount: order.items?.length || 0,
+                createdAt: order.createdAt,
+                formattedDate: moment(order.createdAt).format('DD MMM YYYY, hh:mm A'),
+                canAssign: true
+            };
+        });
+
+        return res.status(200).json({
             success: true,
+            tab,
+            tabCounts,
+            total,
+            count: formattedOrders.length,
+            currentPage: pageNum,
+            totalPages: Math.ceil(total / limitNum) || 1,
+            data: formattedOrders
+        });
+
+    } catch (error) {
+        console.error("getUnassignedDriverOrders Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 2. SCREENSHOT 2: TRACK ALL PHARMACY DRIVERS + STATS CARDS
+// Endpoint: GET /provider/pharmacy/orders/track-drivers
+// =========================================================================
+const trackPharmacyDrivers = async (req, res) => {
+    try {
+        const pharmacyId = new mongoose.Types.ObjectId(req.user.id || req.user._id);
+
+        const drivers = await Driver.find({ vendorId: pharmacyId, isActive: true })
+            .select('-token -aadhaarNumber -password -__v')
+            .sort({ status: -1, updatedAt: -1 })
+            .lean();
+
+        const totalActiveDrivers = drivers.length;
+        const availableDrivers = drivers.filter(d => d.status === 'Available').length;
+        const busyDrivers = drivers.filter(d => d.status === 'Busy').length;
+
+        const driversTrackingData = await Promise.all(drivers.map(async (driver) => {
+            // 1. Pehle active non-delivered, non-cancelled order dhoondein
+            let currentActiveOrder = await PharmacyBooking.findOne({
+                pharmacyId,
+                driverId: driver._id,
+                status: { $nin: ['Delivered', 'Cancelled'] },
+                deliveryStatus: { $nin: ['Delivered', 'CancelledByDriver', 'CancelledByUser'] }
+            })
+                .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v')
+                .populate('userId', 'name phone')
+                .sort({ assignedAt: -1, updatedAt: -1 })
+                .lean();
+
+            // 2. Fallback: Agar driver Busy hai aur active order nahi mila, toh latest assigned order dikhayein
+            if (!currentActiveOrder && driver.status === 'Busy') {
+                currentActiveOrder = await PharmacyBooking.findOne({
+                    pharmacyId,
+                    driverId: driver._id
+                })
+                    .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v')
+                    .populate('userId', 'name phone')
+                    .sort({ assignedAt: -1, updatedAt: -1 })
+                    .lean();
+            }
+
+            let assignmentStatusLabel = "Standing By";
+            if (currentActiveOrder) {
+                if (currentActiveOrder.status === 'Delivered' || currentActiveOrder.deliveryStatus === 'Delivered') {
+                    assignmentStatusLabel = "Delivered";
+                } else if (['OutForDelivery', 'PickedUp'].includes(currentActiveOrder.deliveryStatus)) {
+                    assignmentStatusLabel = "In Transit";
+                } else if (currentActiveOrder.deliveryStatus === 'ReachedLocation') {
+                    assignmentStatusLabel = "Reached Location";
+                } else {
+                    assignmentStatusLabel = currentActiveOrder.deliveryStatus || "Assigned";
+                }
+            }
+
+            return {
+                ...driver,
+                currentActiveOrder: currentActiveOrder || null,
+                currentOrderSummary: currentActiveOrder ? {
+                    orderMongoId: currentActiveOrder._id,
+                    orderId: currentActiveOrder.orderId,
+                    customerName: currentActiveOrder.userId?.name || currentActiveOrder.address?.name || "Customer",
+                    status: currentActiveOrder.status,
+                    deliveryStatus: currentActiveOrder.deliveryStatus,
+                    assignmentLabel: assignmentStatusLabel
+                } : {
+                    orderMongoId: null,
+                    orderId: null,
+                    customerName: null,
+                    status: null,
+                    deliveryStatus: null,
+                    assignmentLabel: "Standing By"
+                }
+            };
+        }));
+
+        return res.status(200).json({
+            success: true,
+            stats: {
+                totalActiveDrivers,
+                availableDrivers,
+                busyDrivers
+            },
             count: driversTrackingData.length,
             data: driversTrackingData
         });
 
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        console.error("trackPharmacyDrivers Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
 // =========================================================================
-// 🚀 NEW: GET PHARMACY ORDER INVOICE DETAILS (For Printing / PDF Generation)
-// Endpoint: GET /provider/pharmacy/orders/invoice/:orderId
-const getPharmacyOrderInvoiceDetails = async (req, res) => {
+// 3. SCREENSHOT 3: VIEW & TRACK MODAL DETAILS (Live Driver Tracker)
+// Endpoint: GET /provider/pharmacy/orders/track-driver/:driverId?orderId=...
+// =========================================================================
+const getDriverLiveTrackDetails = async (req, res) => {
     try {
-        const { orderId } = req.params;
-        const pharmacyId = req.user.id;
+        const { driverId } = req.params;
+        const { orderId } = req.query;
+        const pharmacyId = new mongoose.Types.ObjectId(req.user.id || req.user._id);
 
-        const order = await PharmacyBooking.findOne({
-            $or: [{ _id: mongoose.isValidObjectId(orderId) ? orderId : new mongoose.Types.ObjectId() }, { orderId }],
-            pharmacyId
-        })
-        .select('-deliveryOTP -rejectedBy -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -__v')
-        // 🚨 3. FULL POPULATE: CIN, GST, TAN, PAN, DL, FSSAI, Signature for Vendor Receipt
-        .populate({
-            path: 'pharmacyId',
-            select: 'name address city state country phone email documents.cinNumber documents.gstNumber documents.tanNumber documents.panNumber documents.drugLicenseNumber documents.foodLicenseNumber documents.signatureImage documents.drugLicenses documents.drugLicenseType'
-        })
-        .populate('userId', 'name phone')
-        .lean();
+        if (!mongoose.isValidObjectId(driverId)) {
+            return res.status(400).json({ success: false, message: "Invalid driverId format." });
+        }
+
+        const driver = await Driver.findOne({ _id: driverId, vendorId: pharmacyId })
+            .select('-token -aadhaarNumber -password -__v')
+            .lean();
+
+        if (!driver) {
+            return res.status(404).json({ success: false, message: "Driver not found or unauthorized." });
+        }
+
+        // Order lookup: agar specific ?orderId diya hai toh wo, warna active / latest assigned order
+        let order = null;
+        if (orderId) {
+            const isObjId = mongoose.isValidObjectId(orderId);
+            order = await PharmacyBooking.findOne({
+                pharmacyId,
+                driverId: driver._id,
+                $or: [
+                    ...(isObjId ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
+                    { orderId: String(orderId).trim() }
+                ]
+            })
+                .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v')
+                .populate('userId', 'name phone email')
+                .lean();
+        }
 
         if (!order) {
-            return res.status(404).json({ success: false, message: "Order details not found." });
+            // Try active order first
+            order = await PharmacyBooking.findOne({
+                pharmacyId,
+                driverId: driver._id,
+                status: { $nin: ['Delivered', 'Cancelled'] },
+                deliveryStatus: { $nin: ['Delivered', 'CancelledByDriver', 'CancelledByUser'] }
+            })
+                .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v')
+                .populate('userId', 'name phone email')
+                .sort({ assignedAt: -1, updatedAt: -1 })
+                .lean();
         }
 
-        // Extract 2-digit State Code from GSTIN
-        const gst = order.pharmacyId?.documents?.gstNumber || "";
-        if (order.pharmacyId) {
-            order.pharmacyId.stateCode = gst.length >= 2 ? gst.substring(0, 2) : "N/A";
+        if (!order) {
+            // Fallback to most recent order handled by this driver
+            order = await PharmacyBooking.findOne({
+                pharmacyId,
+                driverId: driver._id
+            })
+                .select('-deliveryOTP -paymentDetails.razorpaySignature -paymentDetails.razorpayOrderId -rejectedBy -__v')
+                .populate('userId', 'name phone email')
+                .sort({ assignedAt: -1, updatedAt: -1 })
+                .lean();
         }
 
-        let calculatedTaxableTotal = 0;
-        let calculatedCgstTotal = 0;
-        let calculatedSgstTotal = 0;
-        const gstSlabBreakdown = {};
+        if (!order) {
+            return res.status(200).json({
+                success: true,
+                hasOrder: false,
+                data: {
+                    driver: {
+                        id: driver._id,
+                        name: driver.name,
+                        phone: driver.phone,
+                        vehicleNumber: driver.vehicleNumber || "N/A",
+                        vehicleType: driver.vehicleType || "Bike",
+                        profilePic: driver.profilePic || null,
+                        status: driver.status,
+                        badgeStatus: driver.status === 'Available' ? 'AVAILABLE' : 'STANDING BY',
+                        currentLocation: driver.location || { lat: 0, lng: 0 }
+                    },
+                    routeStatusTimeline: [],
+                    orderSpecifications: null,
+                    recipientDetails: null,
+                    reassignControl: {
+                        canReassign: false,
+                        warningMessage: "No order currently assigned to this driver."
+                    }
+                }
+            });
+        }
 
-        const enrichedItems = await Promise.all(order.items.map(async (item) => {
-            const itemQty = Number(item.quantity || 1);
-            const itemTotalPrice = Number(item.price || 0) * itemQty;
-            const hsn = item.hsn_number || "30049099";
+        // Determine Driver Badge Status & Timeline Progression
+        const dStatus = order.deliveryStatus || 'PendingAssignment';
+        const oStatus = order.status || 'Placed';
 
-            let batchNo = item.batch_number || "N/A";
-            let expDate = item.expiry_date || "N/A";
-            let packin = item.packaging || "10 TAB";
+        const isDelivered = oStatus === 'Delivered' || dStatus === 'Delivered';
+        const isReached = isDelivered || dStatus === 'ReachedLocation';
+        const isInTransit = isReached || ['PickedUp', 'OutForDelivery'].includes(dStatus) || oStatus === 'Shipped';
+        const isAssignedAccepted = isInTransit || ['Assigned', 'Accepted'].includes(dStatus) || Boolean(order.driverId);
 
-            if (item.medicineId && (batchNo === "N/A" || expDate === "N/A")) {
-                const inv = await MedicineInventory.findOne({
-                    pharmacyId: order.pharmacyId?._id || order.pharmacyId,
-                    medicineId: item.medicineId
-                }).sort({ expiry_date: 1 }).lean();
+        let badgeStatus = "ASSIGNED";
+        if (isDelivered) badgeStatus = "IN TRANSIT"; // Or "DELIVERED" as per status
+        else if (isInTransit) badgeStatus = "IN TRANSIT";
+        else if (driver.status === 'Available') badgeStatus = "AVAILABLE";
 
-                if (inv) {
-                    if (inv.batch_number) batchNo = inv.batch_number;
-                    if (inv.expiry_date) expDate = moment(inv.expiry_date).format('MM/YY');
-                    if (inv.packaging) packin = inv.packaging;
+        const fmtTime = (dt) => (dt ? moment(dt).format('hh:mm A') : null);
+
+        // Exact 5-Step Route Status Timeline (Matches Screenshot 3)
+        const routeStatusTimeline = [
+            {
+                step: 1,
+                key: "PENDING_ASSIGNMENT",
+                title: "Pending Assignment",
+                description: "Awaiting allocation of a standby delivery driver.",
+                timestamp: order.createdAt || null,
+                formattedTime: fmtTime(order.createdAt),
+                isCompleted: true,
+                isCurrent: !isAssignedAccepted
+            },
+            {
+                step: 2,
+                key: "ASSIGNED_AND_ACCEPTED",
+                title: "Assigned & Accepted",
+                description: "Driver assigned and route accepted for pickup.",
+                timestamp: order.assignedAt || (isAssignedAccepted ? order.updatedAt : null),
+                formattedTime: fmtTime(order.assignedAt || (isAssignedAccepted ? order.updatedAt : null)),
+                isCompleted: isAssignedAccepted,
+                isCurrent: isAssignedAccepted && !isInTransit
+            },
+            {
+                step: 3,
+                key: "PICKED_UP_AND_IN_TRANSIT",
+                title: "Picked Up & In Transit",
+                description: "Package picked up from pharmacy, currently on the road.",
+                timestamp: order.startedAt || null,
+                formattedTime: fmtTime(order.startedAt),
+                isCompleted: isInTransit,
+                isCurrent: isInTransit && !isReached
+            },
+            {
+                step: 4,
+                key: "REACHED_LOCATION",
+                title: "Reached Location",
+                description: "Driver arrived at the customer destination coordinates.",
+                timestamp: order.arrivedAt || null,
+                formattedTime: fmtTime(order.arrivedAt),
+                isCompleted: isReached,
+                isCurrent: isReached && !isDelivered
+            },
+            {
+                step: 5,
+                key: "DELIVERED",
+                title: "Delivered",
+                description: "Handoff finished, payment collected, and documentation closed.",
+                timestamp: order.deliveredAt || null,
+                formattedTime: fmtTime(order.deliveredAt),
+                isCompleted: isDelivered,
+                isCurrent: isDelivered
+            }
+        ];
+
+        // Reassign Guard (Matches Screenshot 3 Yellow Banner)
+        const restrictedStatuses = ['Accepted', 'PickedUp', 'OutForDelivery', 'ReachedLocation', 'Delivered'];
+        const canReassign = !restrictedStatuses.includes(dStatus) && !isDelivered && oStatus !== 'Cancelled';
+        let warningMessage = "";
+        if (!canReassign) {
+            warningMessage = isDelivered
+                ? "The order is on the way / delivered, you can't reassign the driver."
+                : "The order is on the way, you can't reassign the driver.";
+        }
+
+        // Order Specifications & Recipient Details
+        const addr = order.address || {};
+        const fullAddressLine1 = [addr.houseNo, addr.sector, addr.landmark].filter(Boolean).join(', ');
+        const fullAddressLine2 = [addr.city, addr.state].filter(Boolean).join(', ') + (addr.pincode ? ` - ${addr.pincode}` : '');
+        const fullAddress = [fullAddressLine1, fullAddressLine2, addr.country].filter(Boolean).join(', ');
+
+        return res.status(200).json({
+            success: true,
+            hasOrder: true,
+            data: {
+                driver: {
+                    id: driver._id,
+                    name: driver.name,
+                    phone: driver.phone,
+                    vehicleNumber: driver.vehicleNumber || "N/A",
+                    vehicleType: driver.vehicleType || "Bike",
+                    profilePic: driver.profilePic || null,
+                    status: driver.status,
+                    badgeStatus,
+                    currentLocation: driver.location || { lat: 0, lng: 0 }
+                },
+                routeStatusTimeline,
+                orderSpecifications: {
+                    orderMongoId: order._id,
+                    orderId: order.orderId,
+                    formattedOrderId: `#${order.orderId}`,
+                    customerName: order.userId?.name || addr.name || "Customer",
+                    createdAt: order.createdAt,
+                    formattedCreatedDate: moment(order.createdAt).format('M/D/YYYY'),
+                    totalBillAmount: Number(order.billSummary?.totalAmount || 0),
+                    databaseStatus: String(order.status || 'PLACED').toUpperCase(),
+                    deliveryStatus: order.deliveryStatus,
+                    paymentMethod: order.paymentMethod,
+                    paymentStatus: order.paymentStatus
+                },
+                recipientDetails: {
+                    name: addr.name || order.userId?.name || "Customer",
+                    addressType: String(addr.addressType || 'HOME').toUpperCase(),
+                    phone: addr.phone || order.userId?.phone || "N/A",
+                    addressLine1: fullAddressLine1,
+                    addressLine2: fullAddressLine2,
+                    country: String(addr.country || 'INDIA').toUpperCase(),
+                    fullAddress: fullAddress || "Address not available"
+                },
+                reassignControl: {
+                    canReassign,
+                    warningMessage
                 }
             }
-
-            let cgstP = item.cgstPercent;
-            let sgstP = item.sgstPercent;
-            if (cgstP === undefined || sgstP === undefined) {
-                const isSupplement = hsn.startsWith('21');
-                cgstP = isSupplement ? 9 : 6;
-                sgstP = isSupplement ? 9 : 6;
-            }
-
-            const totalGstP = cgstP + sgstP;
-            const taxableAmt = item.taxableAmount || Number((itemTotalPrice / (1 + (totalGstP / 100))).toFixed(2));
-            const cgstAmt = item.cgstAmount || Number((taxableAmt * (cgstP / 100)).toFixed(2));
-            const sgstAmt = item.sgstAmount || Number((taxableAmt * (sgstP / 100)).toFixed(2));
-
-            calculatedTaxableTotal += taxableAmt;
-            calculatedCgstTotal += cgstAmt;
-            calculatedSgstTotal += sgstAmt;
-
-            const slabKey = `${totalGstP}%`;
-            if (!gstSlabBreakdown[slabKey]) {
-                gstSlabBreakdown[slabKey] = { gstClass: slabKey, taxable: 0, cgst: 0, sgst: 0 };
-            }
-            gstSlabBreakdown[slabKey].taxable = Number((gstSlabBreakdown[slabKey].taxable + taxableAmt).toFixed(2));
-            gstSlabBreakdown[slabKey].cgst = Number((gstSlabBreakdown[slabKey].cgst + cgstAmt).toFixed(2));
-            gstSlabBreakdown[slabKey].sgst = Number((gstSlabBreakdown[slabKey].sgst + sgstAmt).toFixed(2));
-
-            return {
-                ...item,
-                batch_number: batchNo,
-                expiry_date: expDate,
-                packaging: packin,
-                hsn_number: hsn,
-                discount: 0.00,
-                taxableAmount: taxableAmt,
-                cgstPercent: cgstP,
-                sgstPercent: sgstP,
-                cgstAmount: cgstAmt,
-                sgstAmount: sgstAmt,
-                itemTotalAmount: itemTotalPrice
-            };
-        }));
-
-        order.items = enrichedItems;
-
-        if (!order.billSummary.taxableTotal) {
-            order.billSummary.taxableTotal = Number(calculatedTaxableTotal.toFixed(2));
-            order.billSummary.cgstTotal = Number(calculatedCgstTotal.toFixed(2));
-            order.billSummary.sgstTotal = Number(calculatedSgstTotal.toFixed(2));
-        }
-
-        order.billSummary.amountInWords = numberToWordsIndian(order.billSummary.totalAmount);
-        order.billSummary.gstClassBreakdown = Object.values(gstSlabBreakdown);
-
-        res.json({
-            success: true,
-            message: "Invoice data fetched successfully matching GST receipt.",
-            data: order
         });
 
     } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
+        console.error("getDriverLiveTrackDetails Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 🧾 2. PHARMACY: GET INVOICE DETAILS (JSON)
+// Endpoint: GET /provider/pharmacy/orders/invoice/:orderId
+// =========================================================================
+const getPharmacyOrderInvoiceDetails = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const pharmacyId = req.user.id || req.user._id;
+
+        const invoiceData = await buildPharmacyInvoiceData(orderId, { pharmacyId });
+        if (!invoiceData) {
+            return res.status(404).json({ success: false, message: "Order details not found." });
+        }
+
+        delete invoiceData.sellerPharmacy._signatureLocalPath;
+        invoiceData.downloadUrl = `/provider/pharmacy/orders/invoice/download/${invoiceData.orderId}`;
+
+        return res.status(200).json({
+            success: true,
+            message: "Invoice data fetched successfully matching GST receipt.",
+            data: invoiceData
+        });
+    } catch (error) {
+        console.error("getPharmacyOrderInvoiceDetails Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -1833,7 +2201,7 @@ const calculateDirectPharmacyBillHelper = async (medicines = [], manualDeliveryC
 };
 
 // =========================================================================
-// 1. PHARMACY DIRECT ORDER CREATION (By Chemist)
+// 1. PHARMACY DIRECT ORDER CREATION (Conditional Placement: COD vs Online)
 // Endpoint: POST /provider/pharmacy/orders/create-direct
 // =========================================================================
 const pharmacyCreateOrder = async (req, res) => {
@@ -1846,8 +2214,8 @@ const pharmacyCreateOrder = async (req, res) => {
             address,
             medicines,
             driverId,
-            deliveryCharge = 0, // Chemist sets ANY custom charge here
-            paymentMethod = 'COD',
+            deliveryCharge = 0, // Chemist manually enters any custom charge
+            paymentMethod = 'Online', // 'Online' ya 'COD'
             collectionType = 'Home Delivery',
             anyInstruction = "",
             appointmentDate,
@@ -1873,7 +2241,7 @@ const pharmacyCreateOrder = async (req, res) => {
             if (!parsedAddress.houseNo && !parsedAddress.address && !parsedAddress.city) {
                 return res.status(400).json({
                     success: false,
-                    message: "Complete delivery address (houseNo/address, city, pincode) is required for Home Delivery."
+                    message: "Complete delivery address is required for Home Delivery."
                 });
             }
             if (!parsedAddress.name) parsedAddress.name = customerName;
@@ -1915,10 +2283,8 @@ const pharmacyCreateOrder = async (req, res) => {
             });
         }
 
-        // 4. Validate & Assign Driver (If provided)
+        // 4. Validate Driver (Agar chemist ne driver select kiya ho)
         let assignedDriver = null;
-        let deliveryStatus = 'PendingAssignment';
-
         if (driverId && collectionType === 'Home Delivery') {
             if (!mongoose.Types.ObjectId.isValid(driverId)) {
                 return res.status(400).json({ success: false, message: "Invalid driver ID format." });
@@ -1935,11 +2301,9 @@ const pharmacyCreateOrder = async (req, res) => {
             if (assignedDriver.status === 'Offline') {
                 return res.status(400).json({ success: false, message: "Selected driver is currently Offline." });
             }
-
-            deliveryStatus = 'Assigned';
         }
 
-        // 5. Inventory Verification & Stock Deductions
+        // 5. Check Inventory Availability (Without premature deduction for Online)
         const preparedItemsForCalc = [];
 
         for (const item of parsedMedicines) {
@@ -1980,23 +2344,16 @@ const pharmacyCreateOrder = async (req, res) => {
                 });
             }
 
-            // Deduct Stock if inventory batch exists
-            if (targetInventory) {
-                if (targetInventory.stock_quantity < requestedQty) {
-                    return res.status(400).json({
-                        success: false,
-                        message: `Insufficient inventory stock for '${targetInventory.medicineId?.name || item.name}'. In-stock: ${targetInventory.stock_quantity}.`
-                    });
-                }
-
-                targetInventory.stock_quantity -= requestedQty;
-                if (targetInventory.stock_quantity === 0) {
-                    targetInventory.is_available = false;
-                }
-                await targetInventory.save();
+            // Check if stock is sufficient
+            if (targetInventory && targetInventory.stock_quantity < requestedQty) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Insufficient stock for '${targetInventory.medicineId?.name || item.name}'. Available: ${targetInventory.stock_quantity}.`
+                });
             }
 
             preparedItemsForCalc.push({
+                inventoryId: targetInventory?._id || null,
                 medicineId: targetInventory?.medicineId?._id || (mongoose.isValidObjectId(item.medicineId) ? item.medicineId : null),
                 name: item.name || targetInventory?.medicineId?.name || "Medicine",
                 mrp: lineItemMrp,
@@ -2009,14 +2366,107 @@ const pharmacyCreateOrder = async (req, res) => {
             });
         }
 
-        // 6. 🧮 Use Dedicated Bill Helper for Custom Price & Custom Delivery Fee
+        // 6. Calculate Bill with Chemist's Custom Delivery Fee
         const { processedItems, billSummary } = await calculateDirectPharmacyBillHelper(preparedItemsForCalc, deliveryCharge);
 
         const customOrderId = `DW-DIR-${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}`;
         const freshDeliveryOtp = Math.floor(1000 + Math.random() * 9000).toString();
+        const grandTotal = billSummary.totalAmount;
 
-        // 7. Create Booking Document with dedicated Pharmacy markers
-        const newOrder = await PharmacyBooking.create({
+        const isOnline = (paymentMethod === 'Online');
+
+        // =========================================================================
+        // CASE A: ONLINE PAYMENT (Order created in PENDING state with QR Code)
+        // =========================================================================
+        if (isOnline && grandTotal > 0) {
+            // Generate Razorpay Dynamic UPI QR Code
+            let qrResponse = null;
+            try {
+                qrResponse = await createRazorpayQRCode(
+                    grandTotal,
+                    customOrderId,
+                    customerName,
+                    { pharmacyId: String(pharmacyId), phone: customerPhone }
+                );
+            } catch (qrErr) {
+                return res.status(500).json({
+                    success: false,
+                    message: "Failed to generate Razorpay QR Code: " + qrErr.message
+                });
+            }
+
+            const qrData = {
+                qrCodeId: qrResponse.id,
+                qrImageUrl: qrResponse.image_url,
+                paymentAmount: grandTotal,
+                status: qrResponse.status || 'created',
+                generatedAt: new Date()
+            };
+
+            // Order saved with Pending status (Not placed yet)
+            const pendingOrder = await PharmacyBooking.create({
+                userId: customerUser._id,
+                pharmacyId,
+                orderId: customOrderId,
+                orderType: 'General',
+                collectionType,
+                appointmentDate: appointmentDate ? new Date(appointmentDate) : new Date(),
+                appointmentTime: appointmentTime || (collectionType === 'Home Delivery' ? "Standard Delivery (3 Hours)" : "Self Pickup"),
+                items: processedItems,
+                address: parsedAddress,
+                anyIntruction: anyInstruction.trim(),
+                driverId: assignedDriver?._id || null,
+                deliveryStatus: 'PendingAssignment', // Driver will not be assigned until paid
+                status: 'Pending',                   // 👈 Order is PENDING until customer pays!
+                deliveryOTP: freshDeliveryOtp,
+                paymentMethod: 'Online',
+                paymentStatus: 'Pending',            // 👈 Payment is PENDING
+                billSummary,
+                isDirectPharmacyCreated: true,
+                createdByPharmacyId: pharmacyId,
+                qrCodeDetails: qrData
+            });
+
+            return res.status(201).json({
+                success: true,
+                isPlaced: false,
+                requiresPayment: true,
+                message: "QR Code generated. Order will be PLACED once the customer scans and completes the payment.",
+                orderId: pendingOrder.orderId,
+                qrCode: {
+                    qrCodeId: qrData.qrCodeId,
+                    qrImageUrl: qrData.qrImageUrl,
+                    amountPayable: grandTotal,
+                    status: qrData.status
+                },
+                data: pendingOrder
+            });
+        }
+
+        // =========================================================================
+        // CASE B: COD PAYMENT (Order PLACED IMMEDIATELY + Stock Deducted)
+        // =========================================================================
+        // 1. Deduct Inventory Stock immediately
+        for (const item of preparedItemsForCalc) {
+            if (item.inventoryId) {
+                await MedicineInventory.findOneAndUpdate(
+                    { _id: item.inventoryId },
+                    { $inc: { stock_quantity: -item.quantity } }
+                );
+                // Update availability flag
+                const inv = await MedicineInventory.findById(item.inventoryId);
+                if (inv && inv.stock_quantity <= 0) {
+                    inv.is_available = false;
+                    await inv.save();
+                }
+            }
+        }
+
+        // 2. Determine Initial Fulfillment Status
+        const initialStatus = assignedDriver ? 'Shipped' : (collectionType === 'Self Pickup' ? 'Packed' : 'Placed');
+        const initialDeliveryStatus = assignedDriver ? 'Assigned' : 'PendingAssignment';
+
+        const placedOrder = await PharmacyBooking.create({
             userId: customerUser._id,
             pharmacyId,
             orderId: customOrderId,
@@ -2028,19 +2478,17 @@ const pharmacyCreateOrder = async (req, res) => {
             address: parsedAddress,
             anyIntruction: anyInstruction.trim(),
             driverId: assignedDriver?._id || null,
-            deliveryStatus,
-            status: assignedDriver ? 'Shipped' : (collectionType === 'Self Pickup' ? 'Packed' : 'Placed'),
+            deliveryStatus: initialDeliveryStatus,
+            status: initialStatus,               // 👈 Order is PLACED immediately for COD!
             deliveryOTP: freshDeliveryOtp,
-            paymentMethod,
-            paymentStatus: paymentMethod === 'Online' ? 'Paid' : 'Pending',
+            paymentMethod: 'COD',
+            paymentStatus: 'Pending',
             billSummary,
-
-            // 🌟 DEDICATED PHARMACY CREATED ORDER TAGS
             isDirectPharmacyCreated: true,
             createdByPharmacyId: pharmacyId
         });
 
-        // 8. Assign Driver if selected
+        // 3. Mark Driver Busy
         if (assignedDriver) {
             await Driver.findByIdAndUpdate(assignedDriver._id, { $set: { status: 'Busy' } });
             try {
@@ -2048,21 +2496,144 @@ const pharmacyCreateOrder = async (req, res) => {
                     assignedDriver._id,
                     'driver',
                     "New Delivery Assigned! 📦",
-                    `Direct Order #${newOrder.orderId} assigned. Drop address: ${parsedAddress.city || "Customer location"}.`,
-                    { orderId: newOrder._id.toString(), type: 'delivery_assigned' }
+                    `Direct Order #${placedOrder.orderId} assigned. Drop address: ${parsedAddress.city || "Customer location"}.`,
+                    { orderId: placedOrder._id.toString(), type: 'delivery_assigned' }
                 );
             } catch (e) {}
         }
 
         return res.status(201).json({
             success: true,
-            message: "Direct pharmacy order created successfully and stock updated!",
-            data: newOrder
+            isPlaced: true,
+            requiresPayment: false,
+            message: "Direct pharmacy COD order placed successfully!",
+            orderId: placedOrder.orderId,
+            status: placedOrder.status,
+            data: placedOrder
         });
 
     } catch (error) {
         console.error("pharmacyCreateOrder Error:", error);
         return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 2. CHECK QR PAYMENT STATUS & PLACE ORDER UPON PAYMENT CONFIRMATION
+// Endpoint: GET /provider/pharmacy/orders/check-qr-payment/:orderId
+// =========================================================================
+const checkPharmacyQRPaymentStatus = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const pharmacyId = req.user.id;
+
+        const isObjectId = mongoose.isValidObjectId(orderId);
+        const order = await PharmacyBooking.findOne({
+            pharmacyId: new mongoose.Types.ObjectId(pharmacyId),
+            $or: [
+                ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
+                { orderId: String(orderId).trim() }
+            ]
+        });
+
+        if (!order) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        // If already paid
+        if (order.paymentStatus === 'Paid' && order.status !== 'Pending') {
+            return res.status(200).json({
+                success: true,
+                isPaid: true,
+                isPlaced: true,
+                orderStatus: order.status,
+                paymentStatus: 'Paid',
+                message: "Order has already been confirmed and placed!",
+                orderId: order.orderId
+            });
+        }
+
+        const rzpId = order.qrCodeDetails?.qrCodeId || order.paymentDetails?.razorpayOrderId;
+        let amountReceived = 0;
+
+        if (rzpId) {
+            const check = await fetchRazorpayQRCode(rzpId);
+            amountReceived = (check.payments_amount_received || 0) / 100;
+        }
+
+        // Dev Mode / Manual Confirmation Override:
+        // Agar chemist frontend manual confirm bhejta hai ya Razorpay se amount verify ho jati hai:
+        const isManuallyConfirmed = req.query.confirmManual === 'true';
+
+        if (amountReceived >= order.billSummary.totalAmount || isManuallyConfirmed) {
+            // Deduct Stock
+            for (const item of order.items) {
+                if (item.medicineId) {
+                    await MedicineInventory.findOneAndUpdate(
+                        { pharmacyId: order.pharmacyId, medicineId: item.medicineId },
+                        { $inc: { stock_quantity: -Number(item.quantity) } }
+                    );
+
+                    const inv = await MedicineInventory.findOne({
+                        pharmacyId: order.pharmacyId,
+                        medicineId: item.medicineId
+                    });
+                    if (inv && inv.stock_quantity <= 0) {
+                        inv.is_available = false;
+                        await inv.save();
+                    }
+                }
+            }
+
+            // Assign Driver if selected
+            if (order.driverId) {
+                order.deliveryStatus = 'Assigned';
+                order.status = 'Shipped';
+                await Driver.findByIdAndUpdate(order.driverId, { $set: { status: 'Busy' } });
+            } else {
+                order.status = order.collectionType === 'Self Pickup' ? 'Packed' : 'Placed';
+                order.deliveryStatus = 'PendingAssignment';
+            }
+
+            order.paymentStatus = 'Paid';
+            if (order.qrCodeDetails) order.qrCodeDetails.status = 'closed';
+            order.paymentDetails = {
+                method: 'UPI-QR',
+                amount: order.billSummary.totalAmount,
+                currency: 'INR',
+                status: 'captured',
+                paidAt: new Date()
+            };
+
+            await order.save();
+
+            return res.status(200).json({
+                success: true,
+                isPaid: true,
+                isPlaced: true,
+                orderStatus: order.status,
+                paymentStatus: 'Paid',
+                amountReceived: order.billSummary.totalAmount,
+                message: "🎉 Payment verified! Order has been successfully PLACED and stock deducted.",
+                orderId: order.orderId,
+                data: order
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            isPaid: false,
+            isPlaced: false,
+            orderStatus: 'Pending',
+            paymentStatus: 'Pending',
+            amountExpected: order.billSummary.totalAmount,
+            amountReceived,
+            message: "Awaiting customer payment. Order will be placed upon scan and pay."
+        });
+
+    } catch (error) {
+        console.error("checkPharmacyQRPaymentStatus Error:", error);
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -2324,9 +2895,732 @@ const getPharmacyCreatedOrderDetails = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
+////////////////////////////////////////////////////////////////////////////
+//////////////// Bill Generated by Pharmacy (Direct Order) Helper //////////////////
+////////////////////////////////////////////////////////////////////////////
+// =========================================================================
+// 🧾 HELPER 1: PATH & FILE RESOLVERS (For Signature Image & Invoice PDF)
+// =========================================================================
+const normalizeInvoiceAssetUrl = (filePath) => {
+    if (!filePath || typeof filePath !== 'string') return null;
+    const trimmed = filePath.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
+    let cleanPath = trimmed.replace(/\\/g, '/').replace(/^public\//, '');
+    if (!cleanPath.startsWith('/')) cleanPath = '/' + cleanPath;
+    return cleanPath;
+};
+
+const resolveLocalAssetPath = (filePath) => {
+    if (!filePath || typeof filePath !== 'string') return null;
+    if (filePath.startsWith('http://') || filePath.startsWith('https://')) return null;
+
+    const clean = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const candidates = [
+        path.join(process.cwd(), clean),
+        path.join(process.cwd(), 'public', clean),
+        path.join(process.cwd(), 'public', clean.replace(/^public\//, ''))
+    ];
+
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            return candidate;
+        }
+    }
+    return null;
+};
+
+// =========================================================================
+// 🧾 HELPER 2: BUILD COMPLETE TAX INVOICE PAYLOAD (Matches Screenshot 1:1)
+// =========================================================================
+const buildPharmacyInvoiceData = async (orderIdOrDoc, ownerFilter = {}) => {
+    let order = null;
+
+    if (typeof orderIdOrDoc === 'string' || mongoose.isValidObjectId(orderIdOrDoc)) {
+        const cleanId = String(orderIdOrDoc).trim();
+        const isObjectId = mongoose.isValidObjectId(cleanId);
+
+        order = await PharmacyBooking.findOne({
+            ...ownerFilter,
+            $or: [
+                ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(cleanId) }] : []),
+                { orderId: cleanId }
+            ]
+        })
+            .populate({
+                path: 'pharmacyId',
+                select: 'name address city state country phone email documents.cinNumber documents.gstNumber documents.tanNumber documents.panNumber documents.drugLicenseNumber documents.foodLicenseNumber documents.signatureImage documents.drugLicenses documents.drugLicenseType'
+            })
+            .populate('userId', 'name phone email')
+            .populate('items.medicineId', 'name packaging')
+            .lean();
+    } else if (orderIdOrDoc && orderIdOrDoc._id) {
+        order = orderIdOrDoc;
+    }
+
+    if (!order) return null;
+
+    const pharma = order.pharmacyId || {};
+    const pharmaDocs = pharma.documents || {};
+    const gstNumber = (pharmaDocs.gstNumber || "").trim();
+    const stateCode = gstNumber.length >= 2 ? gstNumber.substring(0, 2) : "N/A";
+
+    const pharmacyAddressParts = [
+        pharma.address,
+        pharma.city,
+        pharma.state,
+        pharma.country
+    ].filter(v => v && String(v).trim() !== "");
+
+    const signatureUrl = normalizeInvoiceAssetUrl(pharmaDocs.signatureImage);
+    const signatureLocalPath = resolveLocalAssetPath(pharmaDocs.signatureImage);
+
+    // Customer details (Address object + User fallback)
+    const addr = order.address || {};
+    const customerName = (addr.name && String(addr.name).trim()) || order.userId?.name || "Customer";
+    const customerPhone = (addr.phone && String(addr.phone).trim()) || order.userId?.phone || "N/A";
+    const customerAddressParts = [
+        addr.houseNo,
+        addr.address,
+        addr.sector,
+        addr.landmark,
+        addr.city,
+        addr.state,
+        addr.pincode
+    ].filter(v => v && String(v).trim() !== "");
+
+    const customerFullAddress = order.collectionType === 'Self Pickup' && customerAddressParts.length === 0
+        ? "Self Pickup at Pharmacy Store"
+        : (customerAddressParts.join(', ') || "N/A");
+
+    // Items & GST Calculation
+    let calculatedItemTotal = 0;
+    let calculatedTaxableTotal = 0;
+    let calculatedCgstTotal = 0;
+    let calculatedSgstTotal = 0;
+    const gstSlabBreakdown = {};
+
+    const enrichedItems = await Promise.all((order.items || []).map(async (item, index) => {
+        const orderedQty = Number(item.quantity || 1);
+        const freeQty = Number(item.freeQuantity || 0);
+        const chargeableQty = Math.max(0, orderedQty - freeQty);
+
+        const rate = Number(item.price || 0);
+        const mrp = Number(item.mrp || rate);
+        const lineAmount = Number((rate * chargeableQty).toFixed(2));
+
+        let hsn = (item.hsn_number && String(item.hsn_number).trim() !== "") ? String(item.hsn_number).trim() : "30049099";
+        let batchNo = item.batch_number || "N/A";
+        let expDate = item.expiry_date || "N/A";
+        let pack = item.packaging || item.medicineId?.packaging || "10 TAB";
+
+        const medId = item.medicineId?._id || item.medicineId;
+        if (medId && (batchNo === "N/A" || expDate === "N/A")) {
+            const inv = await MedicineInventory.findOne({
+                pharmacyId: pharma._id || order.pharmacyId,
+                medicineId: medId
+            }).sort({ expiry_date: 1 }).lean();
+
+            if (inv) {
+                if (inv.batch_number) batchNo = inv.batch_number;
+                if (inv.expiry_date) expDate = moment(inv.expiry_date).format('MM/YY');
+                if (inv.hsn_number && (!item.hsn_number || item.hsn_number === "")) hsn = inv.hsn_number;
+            }
+        }
+
+        // Dynamic HSN slab lookup
+        let cgstP = item.cgstPercent;
+        let sgstP = item.sgstPercent;
+
+        if (cgstP === undefined || sgstP === undefined || (cgstP === 0 && sgstP === 0)) {
+            const hsnDoc = await HsnMaster.findOne({ hsnCode: hsn, isActive: true }).lean();
+            if (hsnDoc && hsnDoc.totalGstPercent !== undefined) {
+                const totalGst = Number(hsnDoc.totalGstPercent || 0);
+                cgstP = totalGst / 2;
+                sgstP = totalGst / 2;
+            } else {
+                const isSupplement = hsn.startsWith('21');
+                cgstP = isSupplement ? 9 : 6;
+                sgstP = isSupplement ? 9 : 6;
+            }
+        }
+
+        const totalGstP = Number(cgstP) + Number(sgstP);
+        const taxableAmt = item.taxableAmount && item.taxableAmount > 0
+            ? Number(item.taxableAmount)
+            : Number((lineAmount / (1 + (totalGstP / 100))).toFixed(2));
+
+        const cgstAmt = item.cgstAmount && item.cgstAmount > 0
+            ? Number(item.cgstAmount)
+            : Number((taxableAmt * (cgstP / 100)).toFixed(2));
+
+        const sgstAmt = item.sgstAmount && item.sgstAmount > 0
+            ? Number(item.sgstAmount)
+            : Number((taxableAmt * (sgstP / 100)).toFixed(2));
+
+        calculatedItemTotal += lineAmount;
+        calculatedTaxableTotal += taxableAmt;
+        calculatedCgstTotal += cgstAmt;
+        calculatedSgstTotal += sgstAmt;
+
+        const slabKey = `${totalGstP}%`;
+        if (!gstSlabBreakdown[slabKey]) {
+            gstSlabBreakdown[slabKey] = {
+                gstClass: slabKey,
+                taxableValue: 0,
+                cgstAmount: 0,
+                sgstAmount: 0
+            };
+        }
+        gstSlabBreakdown[slabKey].taxableValue = Number((gstSlabBreakdown[slabKey].taxableValue + taxableAmt).toFixed(2));
+        gstSlabBreakdown[slabKey].cgstAmount = Number((gstSlabBreakdown[slabKey].cgstAmount + cgstAmt).toFixed(2));
+        gstSlabBreakdown[slabKey].sgstAmount = Number((gstSlabBreakdown[slabKey].sgstAmount + sgstAmt).toFixed(2));
+
+        return {
+            srNo: index + 1,
+            medicineId: medId || null,
+            name: item.name || item.medicineId?.name || "Medicine",
+            pack,
+            batchNo,
+            expiry: expDate,
+            hsn,
+            qty: orderedQty,
+            freeQty,
+            mrp: Number(mrp.toFixed(2)),
+            rate: Number(rate.toFixed(2)),
+            taxable: Number(taxableAmt.toFixed(2)),
+            cgstPercent: cgstP,
+            sgstPercent: sgstP,
+            cgstAmount: Number(cgstAmt.toFixed(2)),
+            sgstAmount: Number(sgstAmt.toFixed(2)),
+            amount: lineAmount
+        };
+    }));
+
+    const bill = order.billSummary || {};
+    const itemsSubtotal = Number((bill.itemTotal ?? calculatedItemTotal).toFixed(2));
+    const deliveryCharge = Number(bill.deliveryCharge || 0);
+    const rapidDeliveryCharge = Number(bill.rapidDeliveryCharge || 0);
+    const slotCharge = Number(bill.slotCharge || 0);
+    const deliveryLogisticsFee = Number((deliveryCharge + rapidDeliveryCharge + slotCharge).toFixed(2));
+    const couponDiscount = Number(bill.couponDiscount || 0);
+    const comboSavings = Number(bill.comboSavings || 0);
+    const grandTotal = Number((bill.totalAmount ?? Math.max(0, itemsSubtotal - couponDiscount + deliveryLogisticsFee)).toFixed(2));
+
+    const invoiceNumber = order.invoiceDetails?.invoiceNumber || order.orderId;
+    const savedPdfUrl = order.invoiceDetails?.pdfUrl || null;
+
+    return {
+        orderMongoId: order._id,
+        orderId: order.orderId,
+        invoiceNumber,
+        invoicePdfUrl: savedPdfUrl,
+        invoiceMeta: {
+            invoiceNumber,
+            invoiceDate: order.createdAt,
+            formattedInvoiceDate: moment(order.createdAt).format('DD MMM YYYY, hh:mm a'),
+            paymentMode: order.paymentMethod || 'COD',
+            paymentStatus: order.paymentStatus || 'Pending',
+            orderStatus: order.status || 'Placed',
+            collectionType: order.collectionType || 'Home Delivery'
+        },
+        sellerPharmacy: {
+            id: pharma._id || null,
+            name: pharma.name || "Pharmacy Partner",
+            address: pharmacyAddressParts.join(', ') || "N/A",
+            city: pharma.city || "",
+            state: pharma.state || "",
+            phone: pharma.phone || "N/A",
+            email: pharma.email || "N/A",
+            cinNumber: pharmaDocs.cinNumber || "N/A",
+            gstNumber: gstNumber || "N/A",
+            stateCode,
+            tanNumber: pharmaDocs.tanNumber || "",
+            panNumber: pharmaDocs.panNumber || "",
+            drugLicenseNumber: pharmaDocs.drugLicenseNumber || "N/A",
+            foodLicenseNumber: pharmaDocs.foodLicenseNumber || "N/A",
+            signatureImage: signatureUrl,
+            _signatureLocalPath: signatureLocalPath // Internal use for PDF
+        },
+        customer: {
+            id: order.userId?._id || null,
+            name: customerName,
+            address: customerFullAddress,
+            phone: customerPhone,
+            email: order.userId?.email || "",
+            addressBreakdown: addr
+        },
+        items: enrichedItems,
+        gstBreakdown: Object.values(gstSlabBreakdown),
+        billSummary: {
+            itemsSubtotal,
+            originalItemTotal: Number((bill.originalItemTotal || itemsSubtotal).toFixed(2)),
+            comboSavings,
+            couponDiscount,
+            taxableAmount: Number(calculatedTaxableTotal.toFixed(2)),
+            cgstTotal: Number(calculatedCgstTotal.toFixed(2)),
+            sgstTotal: Number(calculatedSgstTotal.toFixed(2)),
+            deliveryCharge,
+            rapidDeliveryCharge,
+            slotCharge,
+            deliveryLogisticsFee,
+            grandTotal,
+            amountInWords: numberToWordsIndian(grandTotal)
+        },
+        termsAndConditions: [
+            "1. Goods once sold will not be returned or exchanged without batch verification.",
+            "2. All medicines dispensed strictly under registered pharmacist supervision.",
+            "3. Store medicines in cool, dry conditions away from direct sunlight.",
+            "4. All disputes subject to local jurisdiction only."
+        ],
+        platformDisclaimer: "Facilitated by HealthKangaroo: HealthKangaroo is a digital healthcare technology platform facilitating transaction of business. Products and medicines are directly supplied, billed, and dispensed by the licensed pharmacy vendor shown above. Delivery personnel acts as an authorized delivery agent.",
+        signatory: {
+            forLabel: `FOR ${(pharma.name || "PHARMACY").toUpperCase()}`,
+            subLabel: "(AUTHORISED SIGNATORY)",
+            signatureImage: signatureUrl
+        },
+        footerNote: "Computer Generated Invoice | Dispensed strictly under Registered Pharmacist"
+    };
+};
+
+// =========================================================================
+// 📄 HELPER 3: GENERATE PDF BUFFER (Exact Match to Tax Invoice Layout)
+// =========================================================================
+const generatePharmacyInvoicePdfBuffer = (invoiceData) => {
+    return new Promise((resolve, reject) => {
+        try {
+            const doc = new PDFDocument({ size: 'A4', margin: 32, bufferPages: true });
+            const chunks = [];
+            doc.on('data', chunk => chunks.push(chunk));
+            doc.on('end', () => resolve(Buffer.concat(chunks)));
+            doc.on('error', reject);
+
+            // Optional Unicode font check for ₹ symbol (falls back safely to Rs. if font not present)
+            let currencyPrefix = 'Rs. ';
+            let regularFont = 'Helvetica';
+            let boldFont = 'Helvetica-Bold';
+            const customRegularFont = path.join(process.cwd(), 'public', 'fonts', 'DejaVuSans.ttf');
+            const customBoldFont = path.join(process.cwd(), 'public', 'fonts', 'DejaVuSans-Bold.ttf');
+            if (fs.existsSync(customRegularFont)) {
+                doc.registerFont('CustomRegular', customRegularFont);
+                doc.registerFont('CustomBold', fs.existsSync(customBoldFont) ? customBoldFont : customRegularFont);
+                regularFont = 'CustomRegular';
+                boldFont = 'CustomBold';
+                currencyPrefix = '₹';
+            }
+
+            const fmtMoney = (val) => `${currencyPrefix}${Number(val || 0).toFixed(2)}`;
+
+            const pageWidth = doc.page.width; // 595.28
+            const leftMargin = 32;
+            const contentWidth = pageWidth - 64; // 531.28
+            const teal = '#0D9488';
+            const darkText = '#111827';
+            const mutedText = '#4B5563';
+            const borderGray = '#D1D5DB';
+            const lightGrayBg = '#F9FAFB';
+
+            let y = 32;
+
+            // --- 1. TOP HEADER ---
+            // Left Logo Badge (Vector emblem)
+            doc.save();
+            doc.circle(leftMargin + 20, y + 20, 18).lineWidth(2).strokeColor(teal).stroke();
+            doc.fillColor(teal).font(boldFont).fontSize(11).text('HK', leftMargin + 11, y + 14);
+            doc.restore();
+
+            doc.fillColor(teal).font(boldFont).fontSize(14).text('HEALTH KANGAROO', leftMargin + 48, y + 6);
+            doc.fillColor(mutedText).font(regularFont).fontSize(7.5).text('FACILITATED BY HEALTHKANGAROO PLATFORM', leftMargin + 48, y + 24);
+
+            // Right Header
+            doc.fillColor(darkText).font(boldFont).fontSize(14)
+                .text('TAX INVOICE / RETAIL BILL', leftMargin + 250, y + 4, { width: contentWidth - 250, align: 'right' });
+
+            // Invoice Pill Box
+            const invPillText = `Invoice #: ${invoiceData.invoiceMeta.invoiceNumber}`;
+            doc.font(boldFont).fontSize(8.5);
+            const pillWidth = Math.min(220, doc.widthOfString(invPillText) + 20);
+            const pillX = leftMargin + contentWidth - pillWidth;
+            doc.roundedRect(pillX, y + 23, pillWidth, 18, 4).lineWidth(1).strokeColor(teal).fillAndStroke('#F0FDFA', teal);
+            doc.fillColor(darkText).text(invPillText, pillX, y + 27.5, { width: pillWidth, align: 'center' });
+
+            y += 50;
+            doc.moveTo(leftMargin, y).lineTo(leftMargin + contentWidth, y).lineWidth(1.5).strokeColor(teal).stroke();
+            y += 12;
+
+            // --- 2. SELLER & BUYER BOXES ---
+            const boxGap = 14;
+            const boxWidth = (contentWidth - boxGap) / 2;
+            const seller = invoiceData.sellerPharmacy;
+            const customer = invoiceData.customer;
+
+            const sellerLines = [
+                { text: seller.name, bold: true, size: 10 },
+                { text: seller.address, bold: false, size: 7.8 },
+                { text: `Phone: ${seller.phone}`, bold: false, size: 7.8 },
+                { text: `Email: ${seller.email}`, bold: false, size: 7.8 },
+                { text: `CIN: ${seller.cinNumber}`, bold: false, size: 7.8 },
+                { text: `GST NO: ${seller.gstNumber}`, bold: false, size: 7.8 },
+                { text: `D.L. NO: ${seller.drugLicenseNumber}`, bold: false, size: 7.8 },
+                { text: `Food Lic No: ${seller.foodLicenseNumber}`, bold: false, size: 7.8 }
+            ];
+
+            const customerLines = [
+                { text: customer.name, bold: true, size: 10 },
+                { text: customer.address, bold: false, size: 7.8 },
+                { text: `Phone: ${customer.phone}`, bold: true, size: 7.8 }
+            ];
+
+            const measureBoxHeight = (lines) => {
+                let h = 24;
+                for (const l of lines) {
+                    doc.font(l.bold ? boldFont : regularFont).fontSize(l.size);
+                    h += doc.heightOfString(l.text || 'N/A', { width: boxWidth - 20 }) + 3;
+                }
+                return h + 8;
+            };
+
+            const infoBoxHeight = Math.max(measureBoxHeight(sellerLines), measureBoxHeight(customerLines), 115);
+
+            // Draw Left (Seller) Box
+            doc.roundedRect(leftMargin, y, boxWidth, infoBoxHeight, 4).lineWidth(0.7).fillAndStroke(lightGrayBg, borderGray);
+            let sy = y + 10;
+            doc.fillColor(teal).font(boldFont).fontSize(7.5).text('DISPENSED & SOLD BY (SELLER PHARMACY)', leftMargin + 10, sy, { width: boxWidth - 20 });
+            sy += 13;
+            for (const l of sellerLines) {
+                doc.fillColor(darkText).font(l.bold ? boldFont : regularFont).fontSize(l.size);
+                const textVal = l.text || 'N/A';
+                doc.text(textVal, leftMargin + 10, sy, { width: boxWidth - 20 });
+                sy += doc.heightOfString(textVal, { width: boxWidth - 20 }) + 3;
+            }
+
+            // Draw Right (Customer) Box
+            const rightBoxX = leftMargin + boxWidth + boxGap;
+            doc.roundedRect(rightBoxX, y, boxWidth, infoBoxHeight, 4).lineWidth(0.7).fillAndStroke(lightGrayBg, borderGray);
+            let cy = y + 10;
+            doc.fillColor(teal).font(boldFont).fontSize(7.5).text('BILLED & DELIVERED TO (CUSTOMER)', rightBoxX + 10, cy, { width: boxWidth - 20 });
+            cy += 13;
+            for (const l of customerLines) {
+                doc.fillColor(darkText).font(l.bold ? boldFont : regularFont).fontSize(l.size);
+                const textVal = l.text || 'N/A';
+                doc.text(textVal, rightBoxX + 10, cy, { width: boxWidth - 20 });
+                cy += doc.heightOfString(textVal, { width: boxWidth - 20 }) + 3;
+            }
+
+            y += infoBoxHeight + 12;
+
+            // --- 3. META STRIP ---
+            doc.roundedRect(leftMargin, y, contentWidth, 24, 3).fill('#F3F4F6');
+            const metaColW = contentWidth / 4;
+            const metaItems = [
+                `Invoice Date: ${invoiceData.invoiceMeta.formattedInvoiceDate}`,
+                `Payment Mode: ${invoiceData.invoiceMeta.paymentMode}`,
+                `Payment Status: ${invoiceData.invoiceMeta.paymentStatus}`,
+                `Order Status: ${invoiceData.invoiceMeta.orderStatus}`
+            ];
+            metaItems.forEach((mText, i) => {
+                doc.fillColor(darkText).font(boldFont).fontSize(7.5)
+                    .text(mText, leftMargin + 8 + i * metaColW, y + 8, { width: metaColW - 10 });
+            });
+            y += 32;
+
+            // --- 4. ITEMS TABLE ---
+            const cols = [
+                { label: '#', w: 20, align: 'left' },
+                { label: 'ITEM NAME', w: 108, align: 'left' },
+                { label: 'PACK', w: 42, align: 'left' },
+                { label: 'BATCH NO', w: 46, align: 'left' },
+                { label: 'EXP.', w: 34, align: 'left' },
+                { label: 'HSN', w: 40, align: 'left' },
+                { label: 'QTY', w: 24, align: 'center' },
+                { label: 'MRP', w: 38, align: 'right' },
+                { label: 'RATE', w: 38, align: 'right' },
+                { label: 'TAXABLE', w: 43, align: 'right' },
+                { label: 'CGST%', w: 28, align: 'center' },
+                { label: 'SGST%', w: 28, align: 'center' },
+                { label: 'AMOUNT', w: 42, align: 'right' }
+            ];
+
+            const drawItemsHeader = (topY) => {
+                doc.rect(leftMargin, topY, contentWidth, 20).fill('#1F2937');
+                let cx = leftMargin;
+                doc.fillColor('#FFFFFF').font(boldFont).fontSize(6.5);
+                cols.forEach(c => {
+                    doc.text(c.label, cx + 2, topY + 6.5, { width: c.w - 4, align: c.align });
+                    cx += c.w;
+                });
+                return topY + 20;
+            };
+
+            y = drawItemsHeader(y);
+
+            for (const item of invoiceData.items) {
+                doc.font(regularFont).fontSize(7);
+                const nameHeight = doc.heightOfString(item.name || '', { width: cols[1].w - 4 });
+                const rowH = Math.max(20, nameHeight + 10);
+
+                if (y + rowH > doc.page.height - 100) {
+                    doc.addPage();
+                    y = 32;
+                    y = drawItemsHeader(y);
+                }
+
+                doc.rect(leftMargin, y, contentWidth, rowH).lineWidth(0.5).strokeColor('#E5E7EB').stroke();
+
+                const rowVals = [
+                    String(item.srNo),
+                    item.name,
+                    item.pack,
+                    item.batchNo,
+                    item.expiry,
+                    item.hsn,
+                    String(item.qty),
+                    fmtMoney(item.mrp),
+                    fmtMoney(item.rate),
+                    fmtMoney(item.taxable),
+                    `${item.cgstPercent}%`,
+                    `${item.sgstPercent}%`,
+                    fmtMoney(item.amount)
+                ];
+
+                let cx = leftMargin;
+                doc.fillColor(darkText).font(regularFont).fontSize(7);
+                cols.forEach((c, idx) => {
+                    doc.text(rowVals[idx], cx + 2, y + 6, { width: c.w - 4, align: c.align });
+                    cx += c.w;
+                });
+
+                y += rowH;
+            }
+
+            y += 14;
+
+            // --- 5. GST TAX BREAKDOWN ---
+            const slabs = invoiceData.gstBreakdown.length > 0
+                ? invoiceData.gstBreakdown
+                : [{ gstClass: '12%', taxableValue: invoiceData.billSummary.taxableAmount, cgstAmount: invoiceData.billSummary.cgstTotal, sgstAmount: invoiceData.billSummary.sgstTotal }];
+
+            const gstBlockHeight = 20 + 4 * 18;
+            if (y + gstBlockHeight > doc.page.height - 150) {
+                doc.addPage();
+                y = 32;
+            }
+
+            doc.fillColor(darkText).font(boldFont).fontSize(8.5).text('GST TAX BREAKDOWN', leftMargin, y);
+            y += 14;
+
+            const gstLabelW = 220;
+            const slabW = (contentWidth - gstLabelW) / slabs.length;
+
+            // Row 1 Header
+            doc.rect(leftMargin, y, contentWidth, 18).fillAndStroke('#F3F4F6', borderGray);
+            doc.fillColor(darkText).font(boldFont).fontSize(7.5).text('GST CLASS', leftMargin + 10, y + 5.5, { width: gstLabelW - 20, align: 'center' });
+            slabs.forEach((s, idx) => {
+                doc.text(s.gstClass, leftMargin + gstLabelW + idx * slabW, y + 5.5, { width: slabW, align: 'center' });
+            });
+            y += 18;
+
+            const gstRows = [
+                { label: 'TAXABLE VALUE', key: 'taxableValue' },
+                { label: 'CGST AMOUNT', key: 'cgstAmount' },
+                { label: 'SGST AMOUNT', key: 'sgstAmount' }
+            ];
+
+            gstRows.forEach(gr => {
+                doc.rect(leftMargin, y, contentWidth, 18).lineWidth(0.5).strokeColor(borderGray).stroke();
+                doc.fillColor(darkText).font(boldFont).fontSize(7.5).text(gr.label, leftMargin + 10, y + 5.5, { width: gstLabelW - 20, align: 'center' });
+                doc.font(regularFont).fontSize(7.5);
+                slabs.forEach((s, idx) => {
+                    doc.text(fmtMoney(s[gr.key]), leftMargin + gstLabelW + idx * slabW, y + 5.5, { width: slabW, align: 'center' });
+                });
+                y += 18;
+            });
+
+            y += 16;
+
+            // --- 6. TERMS & CONDITIONS + BILL TOTALS ---
+            if (y + 180 > doc.page.height - 40) {
+                doc.addPage();
+                y = 32;
+            }
+
+            const leftColW = 275;
+            const rightColX = leftMargin + leftColW + 25;
+            const rightColW = contentWidth - leftColW - 25;
+
+            let ly = y;
+            doc.fillColor(darkText).font(boldFont).fontSize(8).text('TERMS & CONDITIONS:', leftMargin, ly);
+            ly += 12;
+            doc.fillColor(mutedText).font(regularFont).fontSize(7.2);
+            invoiceData.termsAndConditions.forEach(t => {
+                doc.text(t, leftMargin, ly, { width: leftColW });
+                ly += doc.heightOfString(t, { width: leftColW }) + 2;
+            });
+            ly += 8;
+            doc.fillColor(darkText).font(boldFont).fontSize(8).text('Amount in Words:', leftMargin, ly);
+            ly += 11;
+            doc.text(`[ ${invoiceData.billSummary.amountInWords} ]`, leftMargin, ly, { width: leftColW });
+            ly += doc.heightOfString(`[ ${invoiceData.billSummary.amountInWords} ]`, { width: leftColW }) + 8;
+
+            // Right Summary
+            let ry = y;
+            const summaryLines = [
+                { label: 'Items Subtotal:', val: fmtMoney(invoiceData.billSummary.itemsSubtotal) },
+                { label: 'Taxable Amount:', val: fmtMoney(invoiceData.billSummary.taxableAmount) },
+                ...(invoiceData.billSummary.couponDiscount > 0 ? [{ label: 'Coupon Discount:', val: `- ${fmtMoney(invoiceData.billSummary.couponDiscount)}` }] : []),
+                { label: 'Delivery Logistics Fee:', val: fmtMoney(invoiceData.billSummary.deliveryLogisticsFee) }
+            ];
+
+            summaryLines.forEach(sl => {
+                doc.fillColor(mutedText).font(regularFont).fontSize(8).text(sl.label, rightColX, ry, { width: rightColW - 80 });
+                doc.fillColor(darkText).font(regularFont).fontSize(8).text(sl.val, rightColX + rightColW - 80, ry, { width: 80, align: 'right' });
+                ry += 14;
+            });
+
+            ry += 4;
+            doc.moveTo(rightColX, ry).lineTo(rightColX + rightColW, ry).lineWidth(1.5).strokeColor(teal).stroke();
+            ry += 8;
+
+            doc.fillColor(darkText).font(boldFont).fontSize(11).text('Grand Total:', rightColX, ry, { width: rightColW - 95 });
+            doc.fillColor(teal).font(boldFont).fontSize(11).text(fmtMoney(invoiceData.billSummary.grandTotal), rightColX + rightColW - 95, ry, { width: 95, align: 'right' });
+            ry += 20;
+
+            y = Math.max(ly, ry) + 10;
+
+            // --- 7. DISCLAIMER BOX ---
+            doc.font(regularFont).fontSize(7);
+            const discH = doc.heightOfString(invoiceData.platformDisclaimer, { width: contentWidth - 16 }) + 14;
+            doc.roundedRect(leftMargin, y, contentWidth, discH, 3).fill('#F3F4F6');
+            doc.fillColor(mutedText).text(invoiceData.platformDisclaimer, leftMargin + 8, y + 7, { width: contentWidth - 16 });
+            y += discH + 16;
+
+            // --- 8. PHARMACY SIGNATURE IMAGE & FOOTER ---
+            if (y + 75 > doc.page.height - 30) {
+                doc.addPage();
+                y = 32;
+            }
+
+            const sigBlockX = leftMargin + contentWidth - 170;
+            if (seller._signatureLocalPath) {
+                try {
+                    doc.image(seller._signatureLocalPath, sigBlockX + 40, y, { fit: [90, 36], align: 'center', valign: 'center' });
+                } catch (imgErr) {
+                    // Fallback line if image format unsupported by pdfkit (e.g. webp)
+                    doc.moveTo(sigBlockX + 20, y + 32).lineTo(sigBlockX + 150, y + 32).lineWidth(0.8).strokeColor(mutedText).stroke();
+                }
+            } else {
+                doc.moveTo(sigBlockX + 20, y + 32).lineTo(sigBlockX + 150, y + 32).lineWidth(0.8).strokeColor(mutedText).stroke();
+            }
+
+            doc.fillColor(darkText).font(boldFont).fontSize(8)
+                .text(invoiceData.signatory.forLabel, sigBlockX, y + 40, { width: 170, align: 'center' });
+            doc.fillColor(mutedText).font(regularFont).fontSize(7)
+                .text(invoiceData.signatory.subLabel, sigBlockX, y + 51, { width: 170, align: 'center' });
+
+            doc.fillColor(mutedText).font(regularFont).fontSize(7)
+                .text(invoiceData.footerNote, leftMargin, y + 46, { width: 320 });
+
+            doc.end();
+        } catch (err) {
+            reject(err);
+        }
+    });
+};
+
+// =========================================================================
+// 🧾 1. PHARMACY: GENERATE BILL & SAVE PDF (With Pharmacy Signature)
+// Endpoint: POST /provider/pharmacy/orders/generate-bill/:orderId
+// =========================================================================
+const generatePharmacyOrderBill = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const pharmacyId = req.user.id || req.user._id;
+
+        const invoiceData = await buildPharmacyInvoiceData(orderId, { pharmacyId });
+        if (!invoiceData) {
+            return res.status(404).json({ success: false, message: "Order not found or unauthorized." });
+        }
+
+        // Ensure directory exists: public/uploads/pharmacy_invoices
+        const invoiceDir = path.join(process.cwd(), 'public', 'uploads', 'pharmacy_invoices');
+        if (!fs.existsSync(invoiceDir)) {
+            fs.mkdirSync(invoiceDir, { recursive: true });
+        }
+
+        const safeFileName = `Invoice-${String(invoiceData.invoiceNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
+        const fullFilePath = path.join(invoiceDir, safeFileName);
+        const publicPdfUrl = `/uploads/pharmacy_invoices/${safeFileName}`;
+
+        // Generate PDF Buffer & Save to Disk
+        const pdfBuffer = await generatePharmacyInvoicePdfBuffer(invoiceData);
+        fs.writeFileSync(fullFilePath, pdfBuffer);
+
+        // Save Invoice Metadata into Order
+        await PharmacyBooking.findByIdAndUpdate(invoiceData.orderMongoId, {
+            $set: {
+                invoiceDetails: {
+                    invoiceNumber: invoiceData.invoiceNumber,
+                    pdfUrl: publicPdfUrl,
+                    generatedAt: new Date(),
+                    generatedBy: pharmacyId
+                }
+            }
+        });
+
+        // Clean internal local path before sending JSON response
+        const responseData = { ...invoiceData };
+        if (responseData.sellerPharmacy) {
+            delete responseData.sellerPharmacy._signatureLocalPath;
+        }
+        responseData.invoicePdfUrl = publicPdfUrl;
+        responseData.downloadUrl = `/provider/pharmacy/orders/invoice/download/${invoiceData.orderId}`;
+
+        return res.status(200).json({
+            success: true,
+            message: "Pharmacy Tax Invoice bill & PDF generated successfully!",
+            data: responseData
+        });
+    } catch (error) {
+        console.error("generatePharmacyOrderBill Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+
+
+// =========================================================================
+// 🧾 3. PHARMACY: DOWNLOAD INVOICE PDF
+// Endpoint: GET /provider/pharmacy/orders/invoice/download/:orderId
+// =========================================================================
+const downloadPharmacyOrderInvoice = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const pharmacyId = req.user.id || req.user._id;
+
+        const invoiceData = await buildPharmacyInvoiceData(orderId, { pharmacyId });
+        if (!invoiceData) {
+            return res.status(404).json({ success: false, message: "Order not found or unauthorized." });
+        }
+
+        const pdfBuffer = await generatePharmacyInvoicePdfBuffer(invoiceData);
+        const safeFileName = `Invoice-${String(invoiceData.invoiceNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.pdf`;
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+        res.setHeader('Content-Length', pdfBuffer.length);
+        return res.send(pdfBuffer);
+    } catch (error) {
+        console.error("downloadPharmacyOrderInvoice Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 module.exports = { getPharmacyDashboardStats, getPharmacyOrders,getPharmacyRapidOrders, getAvailableDrivers,getPharmacyOrderDetails, assignDriverManual, triggerAutoAssignment,reassignDriverManual,updateOrderStatus,
 
-    submitPharmacistReview,getProviderPrescriptionRequests, getProviderPrescriptionRequestDetails, startPrescriptionReview,rejectPrescriptionRequest,getCancelAndReturnOrders, trackPharmacyDrivers, getPharmacyOrderInvoiceDetails,
+    submitPharmacistReview,getProviderPrescriptionRequests, getProviderPrescriptionRequestDetails, startPrescriptionReview,rejectPrescriptionRequest,getCancelAndReturnOrders, trackPharmacyDrivers, getUnassignedDriverOrders,
+    getDriverLiveTrackDetails, getPharmacyOrderInvoiceDetails,
      handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt, pharmacyCreateOrder,
-    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails
+    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails, checkPharmacyQRPaymentStatus, generatePharmacyOrderBill, downloadPharmacyOrderInvoice,generatePharmacyInvoicePdfBuffer,buildPharmacyInvoiceData
  };

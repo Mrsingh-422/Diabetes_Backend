@@ -9,6 +9,7 @@ const LabTest = require('../../../models/LabTest');
 const LabPackage = require('../../../models/LabPackage');
 const MasterLabPackage = require('../../../models/MasterLabPackage');
 const Driver = require('../../../models/Driver');
+const PDFDocument = require('pdfkit');
 const moment = require('moment');
 const fs = require('fs');
 const path = require('path');

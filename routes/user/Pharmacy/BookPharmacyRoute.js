@@ -14,7 +14,9 @@ createPrescriptionRequest,payAndConfirmOrder,verifyPrescriptionRequestPayment,
 getActiveStoreComboOffers,getGlobalActiveComboOffers,getComboOfferDetails,ratePharmacyOrder,
 getSimilarInStockMedicines,
 requestPharmacyOrderReturn,cancelReturnRequestByCustomer,
-retryPharmacyPayment
+retryPharmacyPayment,
+getUserOrderInvoice,
+downloadUserOrderInvoice
 } = require('../../../controllers/user/Pharmacy/BookPharmacy');
 
 // Base URL: /user/pharmacy
@@ -141,5 +143,7 @@ router.post(
 router.post('/orders/return-request/cancel/:orderId', protect('user'), cancelReturnRequestByCustomer);
 
 router.post('/retry-payment', protect('user'), retryPharmacyPayment);
+router.get('/orders/invoice/download/:orderId', protect('user'), downloadUserOrderInvoice);
+router.get('/orders/invoice/:orderId', protect('user'), getUserOrderInvoice);
 
 module.exports = router;

@@ -185,6 +185,13 @@ const labBookingSchema = new mongoose.Schema({
       // Timestamps
     sampleTransitStartedAt: { type: Date, default: null }, // 👈 In-transit timestamp
     sampleDeliveredToLabAt: { type: Date, default: null }, // 👈 Lab arrival timestamp
+    // 🧾 Generated Invoice Tracking
+    invoiceDetails: {
+        invoiceNumber: { type: String, default: null },
+        pdfUrl: { type: String, default: null },
+        generatedAt: { type: Date, default: null },
+        generatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Lab', default: null }
+    },
 
 
 

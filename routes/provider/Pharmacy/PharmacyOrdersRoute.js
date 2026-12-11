@@ -11,7 +11,9 @@ const {
     assignDriverManual , reassignDriverManual,updateOrderStatus,
     submitPharmacistReview,getProviderPrescriptionRequests, getProviderPrescriptionRequestDetails, startPrescriptionReview,rejectPrescriptionRequest,getCancelAndReturnOrders, trackPharmacyDrivers,
     getPharmacyOrderInvoiceDetails,handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt,
-    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails
+    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails, checkPharmacyQRPaymentStatus, generatePharmacyOrderBill,
+    downloadPharmacyOrderInvoice, getUnassignedDriverOrders,
+    getDriverLiveTrackDetails,
 } = require('../../../controllers/provider/Pharmacy/PharmacyOrders');
 
 // Base: /provider/pharmacy/orders
@@ -19,6 +21,8 @@ const {
 
 // Direct Order Creation by Chemist
 router.post('/create-direct', protect('pharmacy'), pharmacyCreateOrder);
+// 2. Poll/Verify QR Payment Status in Real-Time
+router.get('/check-qr-payment/:orderId', protect('pharmacy'), checkPharmacyQRPaymentStatus);
 // 1. List of Pharmacy-created orders (by Chemist)
 router.get('/pharmacy-created/list', protect('pharmacy'), getPharmacyCreatedOrderList);
 // 3. Kisi specific Pharmacy-created order ki Details (by MongoDB _id or orderId)
@@ -69,8 +73,13 @@ router.post(
 );
 
 
-router.get('/track-drivers', protect('pharmacy'), trackPharmacyDrivers);
-router.get('/invoice/:orderId', protect('pharmacy'), getPharmacyOrderInvoiceDetails);
+router.get('/unassigned-orders', protect(['pharmacy', 'clinic-pharmacy']), getUnassignedDriverOrders);
+router.get('/track-drivers', protect(['pharmacy', 'clinic-pharmacy']), trackPharmacyDrivers);
+router.get('/track-driver/:driverId', protect(['pharmacy', 'clinic-pharmacy']), getDriverLiveTrackDetails);
+
+router.post('/generate-bill/:orderId', protect(['pharmacy', 'clinic-pharmacy']), generatePharmacyOrderBill);
+router.get('/invoice/download/:orderId', protect(['pharmacy', 'clinic-pharmacy']), downloadPharmacyOrderInvoice);
+router.get('/invoice/:orderId', protect(['pharmacy', 'clinic-pharmacy']), getPharmacyOrderInvoiceDetails);
 
 // order return and refund flow
 router.put('/orders/return-action/:orderId', protect('pharmacy'), handleReturnRequestAction);

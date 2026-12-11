@@ -24,6 +24,9 @@ const pharmacyBookingSchema = new mongoose.Schema({
         quantity: { type: Number, default: 1 },
         duration: String, // e.g., "5 Days"
         startDate: Date,
+         packaging: { type: String, default: "10 TAB" },
+        batch_number: { type: String, default: "N/A" },
+        expiry_date: { type: String, default: "N/A" },
 
         // 🚨 NEW COMBO / BOGO TRACKING FIELDS
         isComboApplied: { type: Boolean, default: false },
@@ -99,6 +102,13 @@ const pharmacyBookingSchema = new mongoose.Schema({
         default: null,
         index: true
     },
+     qrCodeDetails: {
+        qrCodeId: { type: String, default: null },       // Razorpay QR ID (e.g. qr_xxxx)
+        qrImageUrl: { type: String, default: null },     // Scannable QR code image URL
+        paymentAmount: { type: Number, default: 0 },     // Encoded Grand Total (Medicines + Delivery)
+        status: { type: String, default: 'created' },    // 'created' | 'closed'
+        generatedAt: { type: Date, default: null }
+    },
     // --- PAYMENT & STATUS ---
     paymentMethod: {
         type: String, enum: [
@@ -171,6 +181,12 @@ const pharmacyBookingSchema = new mongoose.Schema({
             type: String
         },
         paidAt: { type: Date, default: null }
+    },
+     invoiceDetails: {
+        invoiceNumber: { type: String, default: null },
+        pdfUrl: { type: String, default: null },
+        generatedAt: { type: Date, default: null },
+        generatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Pharmacy', default: null }
     },
     returnDetails: {
         requestType: { type: String, enum: ['Return', 'Replacement'], default: null },
