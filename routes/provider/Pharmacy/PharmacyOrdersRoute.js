@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../../../middleware/authMiddleware');
 const { 
+    pharmacyCreateOrder,
     getPharmacyDashboardStats,
     getPharmacyOrders, 
     getPharmacyRapidOrders,
@@ -9,10 +10,20 @@ const {
     getAvailableDrivers, 
     assignDriverManual , reassignDriverManual,updateOrderStatus,
     submitPharmacistReview,getProviderPrescriptionRequests, getProviderPrescriptionRequestDetails, startPrescriptionReview,rejectPrescriptionRequest,getCancelAndReturnOrders, trackPharmacyDrivers,
-    getPharmacyOrderInvoiceDetails,handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt
+    getPharmacyOrderInvoiceDetails,handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt,
+    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails
 } = require('../../../controllers/provider/Pharmacy/PharmacyOrders');
 
 // Base: /provider/pharmacy/orders
+
+
+// Direct Order Creation by Chemist
+router.post('/create-direct', protect('pharmacy'), pharmacyCreateOrder);
+// 1. List of Pharmacy-created orders (by Chemist)
+router.get('/pharmacy-created/list', protect('pharmacy'), getPharmacyCreatedOrderList);
+// 3. Kisi specific Pharmacy-created order ki Details (by MongoDB _id or orderId)
+router.get('/pharmacy-created/details/:orderId', protect('pharmacy'), getPharmacyCreatedOrderDetails);
+
 
 router.get('/dashboard-stats', protect('pharmacy'), getPharmacyDashboardStats);
 router.get('/list', protect('pharmacy'), getPharmacyOrders);

@@ -87,7 +87,18 @@ const pharmacyBookingSchema = new mongoose.Schema({
         cancellationFeeApplied: { type: Number, default: 0 },
         noShowFeeApplied: { type: Number, default: 0 }
     },
-
+    // 🌟 PHARMACY DIRECT STORE ORDERS TRACKER
+    isDirectPharmacyCreated: {
+        type: Boolean,
+        default: false,
+        index: true
+    },
+    createdByPharmacyId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Pharmacy',
+        default: null,
+        index: true
+    },
     // --- PAYMENT & STATUS ---
     paymentMethod: {
         type: String, enum: [

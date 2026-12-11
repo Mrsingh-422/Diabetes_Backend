@@ -1,4 +1,6 @@
+// /provider/Pharmacy/PharmacyOrders.js
 const PharmacyBooking = require('../../../models/PharmacyBooking');
+
 const Driver = require('../../../models/Driver');
 const PharmacyPrescriptionRequest = require("../../../models/PharmacyPrescriptionRequest");
 const mongoose = require('mongoose');
@@ -1729,8 +1731,602 @@ const getCancelAndReturnOrders = async (req, res) => {
 };
 
 
+///////////////////////////////////////////////////////////////
+/////////// Pharmacy Direct Order Creation Logic //////////////
+///////////////////////////////////////////////////////////////
+
+
+// =========================================================================
+// 🧮 HELPER: DEDICATED BILL CALCULATION FOR PHARMACY DIRECT ORDERS
+// (Allows Chemist to manually enter ANY custom delivery charge)
+// =========================================================================
+const calculateDirectPharmacyBillHelper = async (medicines = [], manualDeliveryCharge = 0) => {
+    let rawItemTotalWithoutPromo = 0;
+    let itemTotal = 0;
+    let taxableTotal = 0;
+    let cgstTotal = 0;
+    let sgstTotal = 0;
+
+    const processedItems = [];
+
+    for (const item of medicines) {
+        const rawPrice = item.price ?? item.vendor_price ?? 0;
+        const pricePerUnit = (!isNaN(Number(rawPrice)) && rawPrice !== null && rawPrice !== "") ? Number(rawPrice) : 0;
+
+        const rawQty = item.quantity ?? 1;
+        const orderedQty = (!isNaN(Number(rawQty)) && rawQty !== null && rawQty !== "") ? Math.max(1, Number(rawQty)) : 1;
+
+        const rawMrp = item.mrp ?? pricePerUnit;
+        const lineItemMrp = (!isNaN(Number(rawMrp)) && rawMrp !== null && rawMrp !== "") ? Number(rawMrp) : pricePerUnit;
+
+        const lineItemTotal = pricePerUnit * orderedQty;
+        const lineOriginalTotal = lineItemMrp * orderedQty;
+
+        itemTotal += lineItemTotal;
+        rawItemTotalWithoutPromo += lineOriginalTotal;
+
+        // Dynamic HSN & GST Lookup
+        const hsn = item.hsn_number && item.hsn_number.trim() !== "" ? item.hsn_number.trim() : "30049099";
+        let cgstPercent = 6;
+        let sgstPercent = 6;
+
+        if (hsn) {
+            const hsnConfig = await HsnMaster.findOne({ hsnCode: hsn, isActive: true });
+            if (hsnConfig) {
+                const totalGst = Number(hsnConfig.totalGstPercent || 12);
+                cgstPercent = totalGst / 2;
+                sgstPercent = totalGst / 2;
+            }
+        }
+
+        const totalGstPercent = cgstPercent + sgstPercent;
+        const lineTaxable = lineItemTotal / (1 + (totalGstPercent / 100));
+        const lineCgst = lineTaxable * (cgstPercent / 100);
+        const lineSgst = lineTaxable * (sgstPercent / 100);
+
+        taxableTotal += isNaN(lineTaxable) ? 0 : lineTaxable;
+        cgstTotal += isNaN(lineCgst) ? 0 : lineCgst;
+        sgstTotal += isNaN(lineSgst) ? 0 : lineSgst;
+
+        processedItems.push({
+            medicineId: item.medicineId || null,
+            name: item.name || "Medicine",
+            mrp: lineItemMrp,
+            price: pricePerUnit,
+            quantity: orderedQty,
+            duration: item.duration || "Full Course",
+            hsn_number: hsn,
+            taxableAmount: Number((lineTaxable || 0).toFixed(2)),
+            cgstPercent,
+            sgstPercent,
+            cgstAmount: Number((lineCgst || 0).toFixed(2)),
+            sgstAmount: Number((lineSgst || 0).toFixed(2)),
+            isReturnAllowed: Boolean(item.isReturnAllowed),
+            isReplacementAllowed: Boolean(item.isReplacementAllowed)
+        });
+    }
+
+    // 🚨 Pharmacy can freely enter ANY delivery charge (0, 30, 75, 120, etc.)
+    const parsedDeliveryCharge = (!isNaN(Number(manualDeliveryCharge)) && manualDeliveryCharge !== null) 
+        ? Math.max(0, Number(manualDeliveryCharge)) 
+        : 0;
+
+    const grandTotal = Math.round(itemTotal + parsedDeliveryCharge);
+    const comboSavings = Math.max(0, Math.round(rawItemTotalWithoutPromo - itemTotal));
+
+    return {
+        processedItems,
+        billSummary: {
+            itemTotal: Math.round(itemTotal),
+            originalItemTotal: Math.round(rawItemTotalWithoutPromo),
+            comboSavings,
+            deliveryCharge: parsedDeliveryCharge,
+            rapidDeliveryCharge: 0,
+            slotCharge: 0,
+            couponDiscount: 0,
+            taxableTotal: Number((taxableTotal || 0).toFixed(2)),
+            cgstTotal: Number((cgstTotal || 0).toFixed(2)),
+            sgstTotal: Number((sgstTotal || 0).toFixed(2)),
+            totalAmount: grandTotal
+        }
+    };
+};
+
+// =========================================================================
+// 1. PHARMACY DIRECT ORDER CREATION (By Chemist)
+// Endpoint: POST /provider/pharmacy/orders/create-direct
+// =========================================================================
+const pharmacyCreateOrder = async (req, res) => {
+    try {
+        const pharmacyId = req.user.id;
+        const {
+            customerName,
+            customerEmail,
+            customerPhone,
+            address,
+            medicines,
+            driverId,
+            deliveryCharge = 0, // Chemist sets ANY custom charge here
+            paymentMethod = 'COD',
+            collectionType = 'Home Delivery',
+            anyInstruction = "",
+            appointmentDate,
+            appointmentTime
+        } = req.body;
+
+        // 1. Validations
+        if (!customerName || !customerPhone) {
+            return res.status(400).json({
+                success: false,
+                message: "Customer name and customer phone number are required."
+            });
+        }
+
+        let parsedAddress = {};
+        if (collectionType === 'Home Delivery') {
+            if (typeof address === 'string') {
+                try { parsedAddress = JSON.parse(address); } catch (e) { parsedAddress = { houseNo: address }; }
+            } else if (typeof address === 'object' && address !== null) {
+                parsedAddress = address;
+            }
+
+            if (!parsedAddress.houseNo && !parsedAddress.address && !parsedAddress.city) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Complete delivery address (houseNo/address, city, pincode) is required for Home Delivery."
+                });
+            }
+            if (!parsedAddress.name) parsedAddress.name = customerName;
+            if (!parsedAddress.phone) parsedAddress.phone = customerPhone;
+        }
+
+        // 2. Parse Medicines Payload
+        let parsedMedicines = [];
+        if (typeof medicines === 'string') {
+            try { parsedMedicines = JSON.parse(medicines); } catch (e) { parsedMedicines = []; }
+        } else if (Array.isArray(medicines)) {
+            parsedMedicines = medicines;
+        }
+
+        if (!parsedMedicines || parsedMedicines.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Please provide at least one medicine item in 'medicines' array."
+            });
+        }
+
+        // 3. Resolve or Auto-Create User Account
+        const User = require('../../../models/User');
+        let customerUser = await User.findOne({
+            $or: [
+                { phone: customerPhone.trim() },
+                ...(customerEmail ? [{ email: customerEmail.trim().toLowerCase() }] : [])
+            ]
+        });
+
+        if (!customerUser) {
+            customerUser = await User.create({
+                name: customerName.trim(),
+                phone: customerPhone.trim(),
+                email: customerEmail ? customerEmail.trim().toLowerCase() : undefined,
+                role: 'user',
+                profileStatus: 'Approved',
+                isUserRegistered: false
+            });
+        }
+
+        // 4. Validate & Assign Driver (If provided)
+        let assignedDriver = null;
+        let deliveryStatus = 'PendingAssignment';
+
+        if (driverId && collectionType === 'Home Delivery') {
+            if (!mongoose.Types.ObjectId.isValid(driverId)) {
+                return res.status(400).json({ success: false, message: "Invalid driver ID format." });
+            }
+            assignedDriver = await Driver.findOne({
+                _id: driverId,
+                vendorId: pharmacyId,
+                vendorType: 'Pharmacy'
+            });
+
+            if (!assignedDriver) {
+                return res.status(404).json({ success: false, message: "Driver not found or does not belong to your store." });
+            }
+            if (assignedDriver.status === 'Offline') {
+                return res.status(400).json({ success: false, message: "Selected driver is currently Offline." });
+            }
+
+            deliveryStatus = 'Assigned';
+        }
+
+        // 5. Inventory Verification & Stock Deductions
+        const preparedItemsForCalc = [];
+
+        for (const item of parsedMedicines) {
+            const requestedQty = Math.max(1, Number(item.quantity || 1));
+            let targetInventory = null;
+
+            if (item.inventoryId && mongoose.isValidObjectId(item.inventoryId)) {
+                targetInventory = await MedicineInventory.findOne({
+                    _id: item.inventoryId,
+                    pharmacyId,
+                    is_available: true
+                }).populate('medicineId');
+            } else if (item.medicineId && mongoose.isValidObjectId(item.medicineId)) {
+                targetInventory = await MedicineInventory.findOne({
+                    medicineId: item.medicineId,
+                    pharmacyId,
+                    is_available: true,
+                    stock_quantity: { $gte: requestedQty }
+                }).populate('medicineId').sort({ expiry_date: 1 });
+            } else if (item.name) {
+                targetInventory = await MedicineInventory.findOne({
+                    pharmacyId,
+                    is_available: true,
+                    stock_quantity: { $gte: requestedQty }
+                }).populate({
+                    path: 'medicineId',
+                    match: { name: new RegExp(`^${item.name.trim()}$`, 'i') }
+                }).sort({ expiry_date: 1 });
+            }
+
+            const unitPrice = item.price !== undefined ? Number(item.price) : Number(targetInventory?.vendor_price || 0);
+            const lineItemMrp = item.mrp !== undefined ? Number(item.mrp) : Number(targetInventory?.mrp || unitPrice);
+
+            if (unitPrice <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid unit price for medicine: '${item.name || "Item"}'. Must be greater than 0.`
+                });
+            }
+
+            // Deduct Stock if inventory batch exists
+            if (targetInventory) {
+                if (targetInventory.stock_quantity < requestedQty) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Insufficient inventory stock for '${targetInventory.medicineId?.name || item.name}'. In-stock: ${targetInventory.stock_quantity}.`
+                    });
+                }
+
+                targetInventory.stock_quantity -= requestedQty;
+                if (targetInventory.stock_quantity === 0) {
+                    targetInventory.is_available = false;
+                }
+                await targetInventory.save();
+            }
+
+            preparedItemsForCalc.push({
+                medicineId: targetInventory?.medicineId?._id || (mongoose.isValidObjectId(item.medicineId) ? item.medicineId : null),
+                name: item.name || targetInventory?.medicineId?.name || "Medicine",
+                mrp: lineItemMrp,
+                price: unitPrice,
+                quantity: requestedQty,
+                duration: item.duration || "Full Course",
+                hsn_number: targetInventory?.hsn_number || item.hsn_number || "30049099",
+                isReturnAllowed: targetInventory ? Boolean(targetInventory.isReturnAllowed) : false,
+                isReplacementAllowed: targetInventory ? Boolean(targetInventory.isReplacementAllowed) : false
+            });
+        }
+
+        // 6. 🧮 Use Dedicated Bill Helper for Custom Price & Custom Delivery Fee
+        const { processedItems, billSummary } = await calculateDirectPharmacyBillHelper(preparedItemsForCalc, deliveryCharge);
+
+        const customOrderId = `DW-DIR-${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}`;
+        const freshDeliveryOtp = Math.floor(1000 + Math.random() * 9000).toString();
+
+        // 7. Create Booking Document with dedicated Pharmacy markers
+        const newOrder = await PharmacyBooking.create({
+            userId: customerUser._id,
+            pharmacyId,
+            orderId: customOrderId,
+            orderType: 'General',
+            collectionType,
+            appointmentDate: appointmentDate ? new Date(appointmentDate) : new Date(),
+            appointmentTime: appointmentTime || (collectionType === 'Home Delivery' ? "Standard Delivery (3 Hours)" : "Self Pickup"),
+            items: processedItems,
+            address: parsedAddress,
+            anyIntruction: anyInstruction.trim(),
+            driverId: assignedDriver?._id || null,
+            deliveryStatus,
+            status: assignedDriver ? 'Shipped' : (collectionType === 'Self Pickup' ? 'Packed' : 'Placed'),
+            deliveryOTP: freshDeliveryOtp,
+            paymentMethod,
+            paymentStatus: paymentMethod === 'Online' ? 'Paid' : 'Pending',
+            billSummary,
+
+            // 🌟 DEDICATED PHARMACY CREATED ORDER TAGS
+            isDirectPharmacyCreated: true,
+            createdByPharmacyId: pharmacyId
+        });
+
+        // 8. Assign Driver if selected
+        if (assignedDriver) {
+            await Driver.findByIdAndUpdate(assignedDriver._id, { $set: { status: 'Busy' } });
+            try {
+                await sendPushNotification(
+                    assignedDriver._id,
+                    'driver',
+                    "New Delivery Assigned! 📦",
+                    `Direct Order #${newOrder.orderId} assigned. Drop address: ${parsedAddress.city || "Customer location"}.`,
+                    { orderId: newOrder._id.toString(), type: 'delivery_assigned' }
+                );
+            } catch (e) {}
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: "Direct pharmacy order created successfully and stock updated!",
+            data: newOrder
+        });
+
+    } catch (error) {
+        console.error("pharmacyCreateOrder Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 2. GET ONLY PHARMACY-CREATED ORDERS LIST
+// Endpoint: GET /provider/pharmacy/orders/pharmacy-created/list?page=1&limit=20&status=...&search=...
+// =========================================================================
+const getPharmacyCreatedOrderList = async (req, res) => {
+    try {
+        const pharmacyId = req.user.id;
+        const { status, search, page = 1, limit = 20 } = req.query;
+
+        const pageNum = Math.max(1, parseInt(page) || 1);
+        const limitNum = Math.max(1, parseInt(limit) || 20);
+        const skip = (pageNum - 1) * limitNum;
+
+        // 🚨 STRICT QUERY: Only orders created directly by this pharmacy
+        let query = {
+            pharmacyId: new mongoose.Types.ObjectId(pharmacyId),
+            $or: [
+                { isDirectPharmacyCreated: true },
+                { createdByPharmacyId: new mongoose.Types.ObjectId(pharmacyId) },
+                { orderId: { $regex: /^DW-DIR-/i } } // Fallback match for direct prefix
+            ]
+        };
+
+        if (status && status !== 'All') {
+            query.status = status;
+        }
+
+        if (search && search.trim() !== '') {
+            const cleanSearch = search.trim();
+            query.$and = [
+                {
+                    $or: [
+                        { orderId: { $regex: cleanSearch, $options: 'i' } },
+                        { 'address.name': { $regex: cleanSearch, $options: 'i' } },
+                        { 'address.phone': { $regex: cleanSearch, $options: 'i' } }
+                    ]
+                }
+            ];
+        }
+
+        const [total, orders] = await Promise.all([
+            PharmacyBooking.countDocuments(query),
+            PharmacyBooking.find(query)
+                .populate('userId', 'name phone email')
+                .populate('driverId', 'name phone vehicleNumber vehicleType status profilePic')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limitNum)
+                .lean()
+        ]);
+
+        const formattedOrders = orders.map(order => ({
+            _id: order._id,
+            orderId: order.orderId,
+            status: order.status,
+            deliveryStatus: order.deliveryStatus,
+            collectionType: order.collectionType,
+            paymentMethod: order.paymentMethod,
+            paymentStatus: order.paymentStatus,
+            deliveryOTP: order.deliveryOTP,
+            anyInstruction: order.anyIntruction || "",
+
+            customer: {
+                id: order.userId?._id || null,
+                name: order.address?.name || order.userId?.name || "Customer",
+                phone: order.address?.phone || order.userId?.phone || "",
+                email: order.userId?.email || ""
+            },
+
+            deliveryAddress: order.address,
+
+            // Line items summary
+            itemsCount: order.items?.length || 0,
+            items: (order.items || []).map(i => ({
+                medicineId: i.medicineId,
+                name: i.name,
+                price: i.price,
+                mrp: i.mrp,
+                quantity: i.quantity,
+                total: i.price * i.quantity
+            })),
+
+            // Financials with Chemist's entered delivery fee
+            billSummary: {
+                itemTotal: order.billSummary?.itemTotal || 0,
+                deliveryCharge: order.billSummary?.deliveryCharge || 0, // 👈 Pharmacy's manually entered charge
+                taxableTotal: order.billSummary?.taxableTotal || 0,
+                cgstTotal: order.billSummary?.cgstTotal || 0,
+                sgstTotal: order.billSummary?.sgstTotal || 0,
+                totalAmount: order.billSummary?.totalAmount || 0
+            },
+
+            assignedDriver: order.driverId ? {
+                id: order.driverId._id,
+                name: order.driverId.name,
+                phone: order.driverId.phone,
+                vehicleNumber: order.driverId.vehicleNumber,
+                vehicleType: order.driverId.vehicleType,
+                status: order.driverId.status
+            } : null,
+
+            createdAt: order.createdAt,
+            formattedDate: moment(order.createdAt).format('DD MMM YYYY, hh:mm A')
+        }));
+
+        return res.status(200).json({
+            success: true,
+            total,
+            count: formattedOrders.length,
+            currentPage: pageNum,
+            totalPages: Math.ceil(total / limitNum) || 1,
+            data: formattedOrders
+        });
+
+    } catch (error) {
+        console.error("getPharmacyCreatedOrderList Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 3. GET SINGLE PHARMACY-CREATED ORDER DETAILS (By Mongo _id or custom orderId)
+// Endpoint: GET /provider/pharmacy/orders/pharmacy-created/details/:orderId
+// =========================================================================
+const getPharmacyCreatedOrderDetails = async (req, res) => {
+    try {
+        const { orderId } = req.params;
+        const pharmacyId = req.user.id;
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId parameter is required." });
+        }
+
+        const isObjectId = mongoose.isValidObjectId(orderId);
+
+        // 🚨 STRICT QUERY: Matches only if it is a pharmacy-created order belonging to this store
+        const query = {
+            pharmacyId: new mongoose.Types.ObjectId(pharmacyId),
+            $and: [
+                {
+                    $or: [
+                        { isDirectPharmacyCreated: true },
+                        { createdByPharmacyId: new mongoose.Types.ObjectId(pharmacyId) },
+                        { orderId: { $regex: /^DW-DIR-/i } }
+                    ]
+                },
+                {
+                    $or: [
+                        ...(isObjectId ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
+                        { orderId: String(orderId).trim() }
+                    ]
+                }
+            ]
+        };
+
+        const order = await PharmacyBooking.findOne(query)
+            .populate('userId', 'name phone email gender age profilePic')
+            .populate('driverId', 'name phone vehicleNumber vehicleType status location profilePic')
+            .populate('items.medicineId', 'name packaging image_url salt_composition')
+            .lean();
+
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Direct pharmacy order not found or you are not authorized to view this ticket."
+            });
+        }
+
+        // Driver details mapping
+        const driverDetails = order.driverId ? {
+            id: order.driverId._id,
+            name: order.driverId.name,
+            phone: order.driverId.phone,
+            vehicleNumber: order.driverId.vehicleNumber || "N/A",
+            vehicleType: order.driverId.vehicleType || "Bike",
+            profilePic: order.driverId.profilePic || null,
+            status: order.driverId.status || "Busy",
+            currentLocation: {
+                lat: Number(order.driverId.location?.lat || 0),
+                lng: Number(order.driverId.location?.lng || 0)
+            }
+        } : null;
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                _id: order._id,
+                orderId: order.orderId,
+                isDirectPharmacyCreated: true,
+                orderType: 'Direct Counter/Store Order',
+                status: order.status,
+                deliveryStatus: order.deliveryStatus,
+                collectionType: order.collectionType,
+                deliveryOTP: order.deliveryOTP,
+                anyInstruction: order.anyIntruction || "",
+
+                customer: {
+                    id: order.userId?._id || null,
+                    name: order.address?.name || order.userId?.name || "Customer",
+                    phone: order.address?.phone || order.userId?.phone || "",
+                    email: order.userId?.email || "",
+                    gender: order.userId?.gender || null,
+                    age: order.userId?.age || null
+                },
+
+                deliveryAddress: order.address,
+
+                itemsCount: order.items?.length || 0,
+                items: (order.items || []).map(item => ({
+                    medicineId: item.medicineId?._id || item.medicineId,
+                    name: item.name,
+                    image: item.medicineId?.image_url?.[0] || null,
+                    packaging: item.medicineId?.packaging || "10 tablets in 1 strip",
+                    price: Number(item.price || 0),
+                    mrp: Number(item.mrp || item.price || 0),
+                    quantity: Number(item.quantity || 1),
+                    duration: item.duration || "Full Course",
+                    hsn_number: item.hsn_number || "30049099",
+                    taxableAmount: item.taxableAmount || 0,
+                    cgstAmount: item.cgstAmount || 0,
+                    sgstAmount: item.sgstAmount || 0,
+                    lineTotal: (Number(item.price || 0) * Number(item.quantity || 1))
+                })),
+
+                // Financial Breakdown (Includes exact manual delivery fee entered by pharmacy)
+                billSummary: {
+                    itemTotal: order.billSummary?.itemTotal || 0,
+                    originalItemTotal: order.billSummary?.originalItemTotal || order.billSummary?.itemTotal || 0,
+                    comboSavings: order.billSummary?.comboSavings || 0,
+                    deliveryCharge: order.billSummary?.deliveryCharge || 0, // 👈 Pharmacy's entered charge
+                    taxableTotal: order.billSummary?.taxableTotal || 0,
+                    cgstTotal: order.billSummary?.cgstTotal || 0,
+                    sgstTotal: order.billSummary?.sgstTotal || 0,
+                    totalAmount: order.billSummary?.totalAmount || 0
+                },
+
+                paymentInfo: {
+                    method: order.paymentMethod,
+                    status: order.paymentStatus
+                },
+
+                assignedDriver: driverDetails,
+
+                timestamps: {
+                    createdAt: order.createdAt,
+                    formattedDate: moment(order.createdAt).format('DD MMM YYYY, hh:mm A'),
+                    startedAt: order.startedAt || null,
+                    arrivedAt: order.arrivedAt || null,
+                    deliveredAt: order.deliveredAt || null
+                }
+            }
+        });
+
+    } catch (error) {
+        console.error("getPharmacyCreatedOrderDetails Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = { getPharmacyDashboardStats, getPharmacyOrders,getPharmacyRapidOrders, getAvailableDrivers,getPharmacyOrderDetails, assignDriverManual, triggerAutoAssignment,reassignDriverManual,updateOrderStatus,
 
     submitPharmacistReview,getProviderPrescriptionRequests, getProviderPrescriptionRequestDetails, startPrescriptionReview,rejectPrescriptionRequest,getCancelAndReturnOrders, trackPharmacyDrivers, getPharmacyOrderInvoiceDetails,
-     handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt
+     handleReturnRequestAction,approveReturnAndAssignDriver, rejectReturnRequest,confirmStoreReturnReceipt, pharmacyCreateOrder,
+    getPharmacyCreatedOrderList, getPharmacyCreatedOrderDetails
  };
