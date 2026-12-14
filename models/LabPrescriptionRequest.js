@@ -74,8 +74,16 @@ const labPrescriptionRequestSchema = new mongoose.Schema({
 
         deliveryCharge: { type: Number, default: 0 },
         totalAmount: { type: Number, default: 0 }
+    },
+     bookingId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'LabBooking',
+        default: null
+    },
+    bookingCode: {
+        type: String,
+        default: null
     }
-
 
 }, { timestamps: true });
 

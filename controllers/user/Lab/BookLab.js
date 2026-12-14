@@ -1791,44 +1791,99 @@ const bookLabTest = async (req, res) => {
 };
 
 
-// 5. UPLOAD PRESCRIPTION FLOW (Figma logic)
+// Helper: Clean relative path for images/files (agar pehle se top par add nahi kiya hai toh rakhein)
+const formatLabAssetPath = (filePath) => {
+    if (!filePath || typeof filePath !== 'string') return null;
+    if (filePath.startsWith('http://') || filePath.startsWith('https://')) return filePath;
+    let clean = filePath.replace(/\\/g, '/').replace(/^public\//, '');
+    if (!clean.startsWith('/')) clean = '/' + clean;
+    return clean;
+};
+
+// =========================================================================
+// 1. UPLOAD PRESCRIPTION FLOW (Syncs both LabBooking & LabPrescriptionRequest)
+// @route   POST /user/labs/upload-prescription
+// =========================================================================
 const uploadPrescriptionFlow = async (req, res) => {
     try {
-        const { labId, patients, collectionType, address } = req.body;
-        if (!req.files || req.files.length === 0) return res.status(400).json({ message: "Please upload prescription image" });
+        const userId = req.user.id || req.user._id;
+        let { labId, patients, collectionType, address, appointmentDate, appointmentTime } = req.body;
 
-        const images = req.files.map(f => f.path);
-        
+        if (!req.files || req.files.length === 0) {
+            return res.status(400).json({ success: false, message: "Please upload prescription image" });
+        }
+
+        if (typeof patients === 'string') {
+            try { patients = JSON.parse(patients); } catch (e) { patients = []; }
+        }
+        if (typeof address === 'string') {
+            try { address = JSON.parse(address); } catch (e) { address = {}; }
+        }
+
+        const images = req.files.map(f => formatLabAssetPath(f.path));
+
         const presc = await Prescription.create({
-            userId: req.user.id,
+            userId,
             prescriptionImages: images,
             isManualUpload: true
         });
 
+        const bookingCode = `ORD-PR-${crypto.randomInt(1000, 9999)}`;
+        const requestCode = `HK-LREQ-${Date.now().toString().slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
+
         const booking = await LabBooking.create({
-            bookingId: `ORD-PR-${crypto.randomInt(1000, 9999)}`,
-            userId: req.user.id,
+            bookingId: bookingCode,
+            userId,
             labId,
-            patients,
-            collectionType,
-            address,
+            patients: Array.isArray(patients) ? patients : [],
+            collectionType: collectionType || 'Home Collection',
+            address: address || {},
+            appointmentDate: appointmentDate ? new Date(appointmentDate) : new Date(),
+            appointmentTime: appointmentTime || "09:00 AM - 11:00 AM",
             prescriptionId: presc._id,
             bookingType: 'Prescription-Based',
-            status: 'Under Review' 
+            status: 'Under Review'
         });
 
-        // 🚨 Trigger Notification for Lab Prescription reviews
-        await notifyAdminsAndVendor(
+        // Direct link saved via bookingId & bookingCode
+        const prescReq = await LabPrescriptionRequest.create({
+            requestId: requestCode,
+            userId,
             labId,
-            'lab',
-            "New Lab Prescription Inquiry!",
-            `Prescription upload for inquiry #${booking.bookingId} is pending manual review.`,
-            { bookingId: booking._id.toString(), type: 'lab_prescription_review' }
-        );
+            prescriptionImage: images[0],
+            collectionType: collectionType || 'Home Collection',
+            appointmentDate: booking.appointmentDate,
+            appointmentTime: booking.appointmentTime,
+            patients: Array.isArray(patients) ? patients : [],
+            address: address || {},
+            requestedTests: [],
+            bookingId: booking._id,
+            bookingCode: booking.bookingId,
+            status: 'Pending Review'
+        });
 
-        res.json({ success: true, message: "Lab will review and suggest tests", bookingId: booking.bookingId });
-    } catch (error) { res.status(500).json({ message: error.message }); }
+        try {
+            await notifyAdminsAndVendor(
+                labId,
+                'lab',
+                "New Lab Prescription Inquiry!",
+                `Prescription upload for inquiry #${booking.bookingId} is pending manual review.`,
+                { bookingId: booking._id.toString(), requestId: prescReq.requestId, type: 'lab_prescription_review' }
+            );
+        } catch (e) {}
+
+        res.json({
+            success: true,
+            message: "Lab will review and suggest tests",
+            bookingId: booking.bookingId,
+            requestId: prescReq.requestId,
+            data: prescReq
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
+
 // =========================================================================
 // 1. GET MY BOOKINGS (Lightweight Card Summary View)
 // @route   GET /user/labs/my-bookings
@@ -3874,41 +3929,396 @@ const cancelLabPrescriptionRequest = async (req, res) => {
     }
 };
 
-// 2. GET USER'S LAB PRESCRIPTION REQUESTS (List View remains unchanged)
+
+// =========================================================================
+// 2. GET USER'S LAB PRESCRIPTION REQUESTS (100% Synced with Details & Bookings)
+// @route   GET /user/labs/prescription-request/list
+// @access  Private (User)
+// =========================================================================
 const getUserLabPrescriptionRequests = async (req, res) => {
     try {
-        const userId = req.user.id;
-        const page = parseInt(req.query.page) || 1;
-        const limit = 20;
+        const userId = req.user.id || req.user._id;
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.max(1, parseInt(req.query.limit) || 20);
         const skip = (page - 1) * limit;
+        const { status } = req.query;
 
-        const requests = await LabPrescriptionRequest.find({ userId })
-            .populate('labId', 'name profileImage city state address rating')
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit);
+        const requestFilter = { userId };
+        if (status && status !== 'All') {
+            requestFilter.status = status;
+        }
 
-        const total = await LabPrescriptionRequest.countDocuments({ userId });
+        // 1. Fetch ALL Prescription Requests & Prescription-Based Bookings in parallel
+        const [requests, rxBookings] = await Promise.all([
+            LabPrescriptionRequest.find(requestFilter)
+                .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
+                .sort({ createdAt: -1 })
+                .lean(),
+            LabBooking.find({
+                userId,
+                $or: [
+                    { bookingType: 'Prescription-Based' },
+                    { prescriptionId: { $ne: null } }
+                ]
+            })
+                .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
+                .populate('phlebotomistId', 'name phone vehicleNumber vehicleType profilePic status location')
+                .populate('prescriptionId', 'prescriptionImages')
+                .sort({ createdAt: -1 })
+                .lean()
+        ]);
 
-        res.json({
+        // 2. Batch-fetch Master & Lab Inventory Tests/Packages for enriching requestedTests
+        const allMasterIds = [];
+        const allLabIds = new Set();
+
+        requests.forEach(r => {
+            if (r.labId?._id || r.labId) allLabIds.add(String(r.labId?._id || r.labId));
+            (r.requestedTests || []).forEach(rt => {
+                if (rt.masterId && mongoose.isValidObjectId(rt.masterId)) {
+                    allMasterIds.push(new mongoose.Types.ObjectId(rt.masterId));
+                }
+            });
+        });
+
+        const labObjIds = Array.from(allLabIds)
+            .filter(id => mongoose.isValidObjectId(id))
+            .map(id => new mongoose.Types.ObjectId(id));
+
+        const [masterTests, masterPackages, labTests, labPackages] = await Promise.all([
+            allMasterIds.length > 0
+                ? MasterLabTest.find({ _id: { $in: allMasterIds } })
+                    .select('testName testCode mainCategory category sampleType pretestPreparation standardMRP')
+                    .lean()
+                : [],
+            allMasterIds.length > 0
+                ? MasterLabPackage.find({ _id: { $in: allMasterIds } })
+                    .select('packageName mainCategory category sampleTypes reportTime standardMRP')
+                    .lean()
+                : [],
+            labObjIds.length > 0
+                ? LabTest.find({ labId: { $in: labObjIds }, isActive: true })
+                    .select('_id labId masterTestId testName mainCategory sampleType reportTime amount discountPercent discountPrice precaution')
+                    .lean()
+                : [],
+            labObjIds.length > 0
+                ? LabPackage.find({ labId: { $in: labObjIds }, isActive: true })
+                    .select('_id labId masterPackageId packageName mainCategory sampleTypes reportTime mrp discountPercent offerPrice precaution')
+                    .lean()
+                : []
+        ]);
+
+        const masterTestMap = new Map(masterTests.map(t => [String(t._id), t]));
+        const masterPkgMap = new Map(masterPackages.map(p => [String(p._id), p]));
+
+        const matchedBookingIds = new Set();
+        const isCodAvailable = await isCodEnabled('Lab', userId);
+
+        // 3. Process every LabPrescriptionRequest with synced Booking & Billing info
+        const enrichedRequests = requests.map(reqDoc => {
+            const reqLabId = String(reqDoc.labId?._id || reqDoc.labId || '');
+            let linkedBooking = null;
+
+            // Priority 1: Direct bookingId reference on LabPrescriptionRequest
+            if (reqDoc.bookingId) {
+                linkedBooking = rxBookings.find(b => String(b._id) === String(reqDoc.bookingId)) || null;
+            }
+
+            // Priority 2: Match Paid / Pending Payment / Under Review bookings
+            if (!linkedBooking) {
+                linkedBooking = rxBookings.find(b => {
+                    if (matchedBookingIds.has(String(b._id))) return false;
+                    const bLabId = String(b.labId?._id || b.labId || '');
+                    const sameLab = bLabId === reqLabId;
+                    const sameTime = !reqDoc.appointmentTime || b.appointmentTime === reqDoc.appointmentTime;
+                    const createdCloseOrAfter = new Date(b.createdAt).getTime() >= new Date(reqDoc.createdAt).getTime() - 60000;
+                    return sameLab && sameTime && createdCloseOrAfter && (reqDoc.status === 'Paid' || reqDoc.status === 'Pending Payment' || b.bookingId?.startsWith('ORD-PR-'));
+                });
+            }
+
+            // Priority 3: Relaxed fallback for Paid requests
+            if (!linkedBooking && (reqDoc.status === 'Paid' || reqDoc.status === 'Pending Payment')) {
+                linkedBooking = rxBookings.find(b => {
+                    if (matchedBookingIds.has(String(b._id))) return false;
+                    const bLabId = String(b.labId?._id || b.labId || '');
+                    return bLabId === reqLabId && new Date(b.createdAt).getTime() >= new Date(reqDoc.createdAt).getTime() - 60000;
+                });
+            }
+
+            if (linkedBooking) {
+                matchedBookingIds.add(String(linkedBooking._id));
+            }
+
+            if (reqDoc.labId?.profileImage) {
+                reqDoc.labId.profileImage = formatLabAssetPath(reqDoc.labId.profileImage);
+            }
+
+            // Enrich requestedTests for this lab
+            const enrichedRequestedTests = (reqDoc.requestedTests || []).map(rt => {
+                const mId = rt.masterId ? String(rt.masterId) : null;
+                const lowerName = (rt.name || '').trim().toLowerCase();
+
+                const masterTest = mId ? masterTestMap.get(mId) : null;
+                const masterPkg = mId ? masterPkgMap.get(mId) : null;
+
+                const labTest = labTests.find(lt =>
+                    String(lt.labId) === reqLabId &&
+                    ((mId && (String(lt.masterTestId) === mId || String(lt._id) === mId)) ||
+                     (lt.testName && lt.testName.trim().toLowerCase() === lowerName))
+                ) || null;
+
+                const labPkg = labPackages.find(lp =>
+                    String(lp.labId) === reqLabId &&
+                    ((mId && (String(lp.masterPackageId) === mId || String(lp._id) === mId)) ||
+                     (lp.packageName && lp.packageName.trim().toLowerCase() === lowerName))
+                ) || null;
+
+                const isPkg = rt.productType === 'LabPackage' || Boolean(masterPkg || labPkg);
+                const labSellingPrice = isPkg
+                    ? (labPkg?.offerPrice ?? labPkg?.mrp ?? null)
+                    : (labTest?.discountPrice ?? labTest?.amount ?? null);
+
+                const mrp = isPkg
+                    ? (labPkg?.mrp ?? masterPkg?.standardMRP ?? rt.price ?? 0)
+                    : (labTest?.amount ?? masterTest?.standardMRP ?? rt.price ?? 0);
+
+                const effectivePrice = Number(
+                    labSellingPrice !== null
+                        ? labSellingPrice
+                        : (rt.price && rt.price > 0 ? rt.price : mrp)
+                );
+
+                return {
+                    _id: rt._id,
+                    masterId: rt.masterId || null,
+                    productType: rt.productType || (isPkg ? 'LabPackage' : 'Manual'),
+                    name: rt.name || labTest?.testName || labPkg?.packageName || masterTest?.testName || masterPkg?.packageName || "Diagnostic Test",
+                    price: effectivePrice,
+                    mrp: Number(mrp) || 0,
+                    labPrice: labSellingPrice !== null ? Number(labSellingPrice) : null,
+                    inLabInventory: Boolean(labTest || labPkg),
+                    labTestId: labTest?._id || null,
+                    labPackageId: labPkg?._id || null,
+                    testCode: masterTest?.testCode || null,
+                    mainCategory: labTest?.mainCategory || labPkg?.mainCategory || masterTest?.mainCategory || masterPkg?.mainCategory || null,
+                    category: masterTest?.category || masterPkg?.category || null,
+                    sampleType: labTest?.sampleType || masterTest?.sampleType || (labPkg?.sampleTypes?.[0] || masterPkg?.sampleTypes?.[0]) || null,
+                    reportTime: labTest?.reportTime || labPkg?.reportTime || masterPkg?.reportTime || null,
+                    pretestPreparation: labTest?.precaution || labPkg?.precaution || masterTest?.pretestPreparation || null
+                };
+            });
+
+            const bill = reqDoc.verifiedBill || {};
+            const billedItems = Array.isArray(bill.items) ? bill.items : [];
+            const isBillGenerated = ['Bill Generated', 'Pending Payment', 'Paid'].includes(reqDoc.status);
+            const canPayNow = ['Bill Generated', 'Pending Payment'].includes(reqDoc.status);
+            const isPaid = reqDoc.status === 'Paid';
+            const canCancel = !['Paid', 'Rejected', 'Cancelled', 'Expired'].includes(reqDoc.status);
+
+            const billingSummary = {
+                isBillGenerated,
+                canPayNow,
+                isPaid,
+                canCancel,
+                isCodAvailable,
+                itemsCount: billedItems.length,
+                itemTotal: Number(bill.itemTotal || 0),
+                taxableTotal: Number(bill.taxableTotal || 0),
+                cgstTotal: Number(bill.cgstTotal || 0),
+                sgstTotal: Number(bill.sgstTotal || 0),
+                deliveryCharge: Number(bill.deliveryCharge || 0),
+                totalAmount: Number(bill.totalAmount || 0),
+                items: billedItems
+            };
+
+            const convertedBooking = linkedBooking
+                ? {
+                    _id: linkedBooking._id,
+                    bookingId: linkedBooking.bookingId,
+                    status: linkedBooking.status,
+                    collectionType: linkedBooking.collectionType,
+                    appointmentDate: linkedBooking.appointmentDate,
+                    appointmentTime: linkedBooking.appointmentTime,
+                    paymentMethod: linkedBooking.paymentMethod,
+                    paymentStatus: linkedBooking.paymentStatus,
+                    pickupOtp: linkedBooking.tracking?.otp || null,
+                    phlebotomist: linkedBooking.phlebotomistId || null,
+                    items: linkedBooking.items || { tests: [], packages: [] },
+                    billSummary: linkedBooking.billSummary || {},
+                    reportFile: linkedBooking.reportFile || null,
+                    patientReports: linkedBooking.patientReports || [],
+                    isAllReportsUploaded: linkedBooking.status === 'Completed',
+                    hasAnyReport: (linkedBooking.patientReports && linkedBooking.patientReports.length > 0) || Boolean(linkedBooking.reportFile),
+                    createdAt: linkedBooking.createdAt
+                }
+                : null;
+
+            return {
+                ...reqDoc,
+                prescriptionImage: formatLabAssetPath(reqDoc.prescriptionImage),
+                requestedTests: enrichedRequestedTests,
+                requestedTestsCount: enrichedRequestedTests.length,
+                tests: enrichedRequestedTests,
+                displayStatus: convertedBooking ? convertedBooking.status : reqDoc.status,
+                isBillGenerated,
+                canPayNow,
+                isPaid,
+                bookingId: convertedBooking?.bookingId || reqDoc.bookingCode || null,
+                bookingMongoId: convertedBooking?._id || reqDoc.bookingId || null,
+                billingSummary,
+                convertedBooking,
+                reports: convertedBooking
+                    ? {
+                        hasAnyReport: convertedBooking.hasAnyReport,
+                        isAllReportsUploaded: convertedBooking.isAllReportsUploaded,
+                        reportFile: convertedBooking.reportFile,
+                        patientReports: convertedBooking.patientReports
+                    }
+                    : {
+                        hasAnyReport: false,
+                        isAllReportsUploaded: false,
+                        reportFile: null,
+                        patientReports: []
+                    }
+            };
+        });
+
+        // 4. Include standalone Prescription-Based LabBookings (e.g. from /upload-prescription)
+        const standaloneBookings = rxBookings
+            .filter(b => !matchedBookingIds.has(String(b._id)))
+            .filter(b => !status || status === 'All' || b.status === status)
+            .map(b => {
+                if (b.labId?.profileImage) {
+                    b.labId.profileImage = formatLabAssetPath(b.labId.profileImage);
+                }
+                const firstImg = b.prescriptionId?.prescriptionImages?.[0] || null;
+                const mappedTests = [
+                    ...(b.items?.tests || []).map(t => ({
+                        name: t.name,
+                        price: Number(t.price || 0),
+                        mrp: Number(t.price || 0),
+                        productType: 'LabTest',
+                        masterId: t.testId || null
+                    })),
+                    ...(b.items?.packages || []).map(p => ({
+                        name: p.name,
+                        price: Number(p.price || 0),
+                        mrp: Number(p.price || 0),
+                        productType: 'LabPackage',
+                        masterId: p.packageId || null
+                    }))
+                ];
+
+                const totalAmt = Number(b.billSummary?.totalAmount || 0);
+                const isPaid = b.paymentStatus === 'Paid';
+                const canPayNow = b.status === 'Tests Added' || (b.status === 'Pending' && !isPaid);
+                const hasAnyReport = (b.patientReports && b.patientReports.length > 0) || Boolean(b.reportFile);
+
+                return {
+                    _id: b._id,
+                    requestId: b.bookingId,
+                    userId: b.userId,
+                    labId: b.labId,
+                    prescriptionImage: formatLabAssetPath(firstImg),
+                    patients: b.patients || [],
+                    requestedTests: mappedTests,
+                    requestedTestsCount: mappedTests.length,
+                    tests: mappedTests,
+                    collectionType: b.collectionType,
+                    appointmentDate: b.appointmentDate,
+                    appointmentTime: b.appointmentTime,
+                    address: b.address,
+                    status: isPaid || b.status === 'Confirmed' ? 'Paid' : b.status,
+                    displayStatus: b.status,
+                    isBillGenerated: totalAmt > 0,
+                    canPayNow,
+                    isPaid,
+                    bookingId: b.bookingId,
+                    bookingMongoId: b._id,
+                    billingSummary: {
+                        isBillGenerated: totalAmt > 0,
+                        canPayNow,
+                        isPaid,
+                        canCancel: !['Sample Collected', 'Sample on the way to lab', 'Sample Delivered to Lab', 'Testing', 'Report Generated', 'Completed', 'Cancelled'].includes(b.status),
+                        isCodAvailable,
+                        itemsCount: mappedTests.length,
+                        itemTotal: Number(b.billSummary?.itemTotal || 0),
+                        taxableTotal: 0,
+                        cgstTotal: 0,
+                        sgstTotal: 0,
+                        deliveryCharge: Number(b.billSummary?.homeVisitCharge || 0),
+                        totalAmount: totalAmt,
+                        items: mappedTests.map(m => ({
+                            name: m.name,
+                            pricePerUnit: m.price,
+                            quantity: 1,
+                            totalPrice: m.price
+                        }))
+                    },
+                    convertedBooking: {
+                        _id: b._id,
+                        bookingId: b.bookingId,
+                        status: b.status,
+                        collectionType: b.collectionType,
+                        appointmentDate: b.appointmentDate,
+                        appointmentTime: b.appointmentTime,
+                        paymentMethod: b.paymentMethod,
+                        paymentStatus: b.paymentStatus,
+                        pickupOtp: b.tracking?.otp || null,
+                        phlebotomist: b.phlebotomistId || null,
+                        items: b.items || { tests: [], packages: [] },
+                        billSummary: b.billSummary || {},
+                        reportFile: b.reportFile || null,
+                        patientReports: b.patientReports || [],
+                        isAllReportsUploaded: b.status === 'Completed',
+                        hasAnyReport,
+                        createdAt: b.createdAt
+                    },
+                    reports: {
+                        hasAnyReport,
+                        isAllReportsUploaded: b.status === 'Completed',
+                        reportFile: b.reportFile || null,
+                        patientReports: b.patientReports || []
+                    },
+                    createdAt: b.createdAt,
+                    updatedAt: b.updatedAt
+                };
+            });
+
+        // 5. Merge, Sort Latest First & Paginate
+        const combined = [...enrichedRequests, ...standaloneBookings].sort(
+            (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+        );
+
+        const total = combined.length;
+        const paginatedData = combined.slice(skip, skip + limit);
+
+        res.status(200).json({
             success: true,
-            count: requests.length,
-            totalPages: Math.ceil(total / limit),
+            total,
+            count: paginatedData.length,
+            totalPages: Math.ceil(total / limit) || 1,
             currentPage: page,
-            data: requests
+            data: paginatedData
         });
     } catch (error) {
+        console.error("getUserLabPrescriptionRequests Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
-// 3. GET SINGLE REQUEST DETAILS (Full Prescription-to-Report End-to-End Flow)
+// =========================================================================
+// 2A. GET SINGLE REQUEST DETAILS (Supports Request _id, HK-LREQ-..., Booking _id, ORD-RX-..., ORD-PR-...)
 // @route   GET /user/labs/prescription-request/details/:requestId
 // @access  Private (User)
+// =========================================================================
 const getUserLabPrescriptionRequestDetails = async (req, res) => {
     try {
         const { requestId } = req.params;
-        const userId = req.user.id;
+        const userId = req.user.id || req.user._id;
+
+        if (!requestId || String(requestId).trim() === '') {
+            return res.status(400).json({ success: false, message: "requestId parameter is required." });
+        }
 
         const cleanId = String(requestId).trim();
         const isObjectId = mongoose.Types.ObjectId.isValid(cleanId);
@@ -3917,16 +4327,116 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
             ...(isObjectId ? { $or: [{ _id: cleanId }, { requestId: cleanId }] } : { requestId: cleanId })
         };
 
-        const request = await LabPrescriptionRequest.findOne(query)
+        let request = await LabPrescriptionRequest.findOne(query)
             .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
             .populate('userId', 'name phone email profilePic gender age')
             .lean();
 
+        let preMatchedBooking = null;
+
+        // FALLBACK: Agar frontend ne LabBooking._id ya bookingId (ORD-RX-... / ORD-PR-...) bheja ho
         if (!request) {
+            preMatchedBooking = await LabBooking.findOne({
+                userId,
+                ...(isObjectId ? { $or: [{ _id: cleanId }, { bookingId: cleanId }] } : { bookingId: cleanId })
+            })
+                .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
+                .populate('userId', 'name phone email profilePic gender age')
+                .populate('phlebotomistId', 'name phone vehicleNumber vehicleType profilePic status location')
+                .populate('prescriptionId', 'prescriptionImages')
+                .lean();
+
+            if (preMatchedBooking) {
+                const bLabId = preMatchedBooking.labId?._id || preMatchedBooking.labId;
+                request = await LabPrescriptionRequest.findOne({
+                    userId,
+                    $or: [
+                        { bookingId: preMatchedBooking._id },
+                        {
+                            labId: bLabId,
+                            appointmentDate: preMatchedBooking.appointmentDate,
+                            appointmentTime: preMatchedBooking.appointmentTime,
+                            createdAt: { $lte: preMatchedBooking.createdAt }
+                        }
+                    ]
+                })
+                    .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
+                    .populate('userId', 'name phone email profilePic gender age')
+                    .sort({ createdAt: -1 })
+                    .lean();
+
+                if (!request) {
+                    request = await LabPrescriptionRequest.findOne({
+                        userId,
+                        labId: bLabId,
+                        createdAt: { $lte: preMatchedBooking.createdAt }
+                    })
+                        .populate('labId', 'name phone email profileImage city state address rating totalReviews location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
+                        .populate('userId', 'name phone email profilePic gender age')
+                        .sort({ createdAt: -1 })
+                        .lean();
+                }
+
+                // Standalone Prescription-Based LabBooking fallback
+                if (!request) {
+                    request = {
+                        _id: preMatchedBooking._id,
+                        requestId: preMatchedBooking.bookingId,
+                        userId: preMatchedBooking.userId,
+                        labId: preMatchedBooking.labId,
+                        prescriptionImage: preMatchedBooking.prescriptionId?.prescriptionImages?.[0] || null,
+                        patients: preMatchedBooking.patients || [],
+                        requestedTests: [
+                            ...(preMatchedBooking.items?.tests || []).map(t => ({ name: t.name, price: t.price, productType: 'LabTest', masterId: t.testId })),
+                            ...(preMatchedBooking.items?.packages || []).map(p => ({ name: p.name, price: p.price, productType: 'LabPackage', masterId: p.packageId }))
+                        ],
+                        collectionType: preMatchedBooking.collectionType,
+                        appointmentDate: preMatchedBooking.appointmentDate,
+                        appointmentTime: preMatchedBooking.appointmentTime,
+                        address: preMatchedBooking.address,
+                        status: preMatchedBooking.paymentStatus === 'Paid' || preMatchedBooking.status === 'Confirmed' ? 'Paid' : preMatchedBooking.status,
+                        rejectReason: preMatchedBooking.cancelReason || null,
+                        bookingId: preMatchedBooking._id,
+                        bookingCode: preMatchedBooking.bookingId,
+                        verifiedBill: {
+                            items: [
+                                ...(preMatchedBooking.items?.tests || []).map(t => ({ name: t.name, pricePerUnit: t.price, quantity: 1, totalPrice: t.price })),
+                                ...(preMatchedBooking.items?.packages || []).map(p => ({ name: p.name, pricePerUnit: p.price, quantity: 1, totalPrice: p.price }))
+                            ],
+                            itemTotal: preMatchedBooking.billSummary?.itemTotal || 0,
+                            deliveryCharge: preMatchedBooking.billSummary?.homeVisitCharge || 0,
+                            totalAmount: preMatchedBooking.billSummary?.totalAmount || 0
+                        },
+                        createdAt: preMatchedBooking.createdAt,
+                        updatedAt: preMatchedBooking.updatedAt
+                    };
+                }
+            }
+        }
+
+        if (!request) {
+            if (isObjectId) {
+                const otherOwner = await LabPrescriptionRequest.findById(cleanId).select('userId requestId').lean()
+                    || await LabBooking.findById(cleanId).select('userId bookingId').lean();
+                if (otherOwner) {
+                    console.warn(`⚠️ [LAB RX 403] ID ${cleanId} belongs to userId=${otherOwner.userId}, token userId=${userId}`);
+                    return res.status(403).json({
+                        success: false,
+                        message: `Access denied: This lab prescription record belongs to another user (${otherOwner.userId}).`
+                    });
+                }
+            }
             return res.status(404).json({ success: false, message: "Request details not found" });
         }
 
         const labId = request.labId?._id || request.labId;
+
+        if (request.prescriptionImage) {
+            request.prescriptionImage = formatLabAssetPath(request.prescriptionImage);
+        }
+        if (request.labId?.profileImage) {
+            request.labId.profileImage = formatLabAssetPath(request.labId.profileImage);
+        }
 
         // 1. Enrich User-Selected Tests (requestedTests) with Master + Lab Inventory Info
         const rawReqTests = Array.isArray(request.requestedTests) ? request.requestedTests : [];
@@ -4046,10 +4556,18 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
             items: billedItems
         };
 
-        // 3. Fetch Linked Converted LabBooking (If request has been Paid / Converted)
+        // 3. Fetch Linked Converted LabBooking (Priority 1: Direct request.bookingId)
         let convertedBooking = null;
-        if (isPaid || request.status === 'Pending Payment') {
-            let bookingDoc = await LabBooking.findOne({
+        let bookingDoc = preMatchedBooking;
+
+        if (!bookingDoc && request.bookingId) {
+            bookingDoc = await LabBooking.findById(request.bookingId)
+                .populate('phlebotomistId', 'name phone vehicleNumber vehicleType profilePic status location')
+                .lean();
+        }
+
+        if (!bookingDoc && (isPaid || request.status === 'Pending Payment')) {
+            bookingDoc = await LabBooking.findOne({
                 userId,
                 labId,
                 bookingType: 'Prescription-Based',
@@ -4061,7 +4579,6 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
                 .sort({ createdAt: -1 })
                 .lean();
 
-            // Fallback match if appointmentDate/Time format differed
             if (!bookingDoc && isPaid) {
                 bookingDoc = await LabBooking.findOne({
                     userId,
@@ -4073,54 +4590,54 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
                     .sort({ createdAt: -1 })
                     .lean();
             }
+        }
 
-            if (bookingDoc) {
-                const patientsWithReports = (bookingDoc.patients || []).map(p => {
-                    const matchedReport = (bookingDoc.patientReports || []).find(
-                        pr => String(pr.patientId) === String(p.patientId)
-                    );
-                    return {
-                        patientId: p.patientId,
-                        name: p.name,
-                        age: p.age,
-                        gender: p.gender,
-                        relation: p.relation,
-                        hasReport: Boolean(matchedReport?.reportFile || p.medicalReport),
-                        reportUrl: matchedReport?.reportFile || p.medicalReport || null
-                    };
-                });
-
-                convertedBooking = {
-                    _id: bookingDoc._id,
-                    bookingId: bookingDoc.bookingId,
-                    status: bookingDoc.status,
-                    collectionType: bookingDoc.collectionType,
-                    appointmentDate: bookingDoc.appointmentDate,
-                    appointmentTime: bookingDoc.appointmentTime,
-                    paymentMethod: bookingDoc.paymentMethod,
-                    paymentStatus: bookingDoc.paymentStatus,
-                    paymentDetails: bookingDoc.paymentDetails || null,
-                    pickupOtp: bookingDoc.tracking?.otp || null,
-                    phlebotomist: bookingDoc.phlebotomistId || null,
-                    items: bookingDoc.items || { tests: [], packages: [] },
-                    billSummary: bookingDoc.billSummary || {},
-                    timestamps: {
-                        startedAt: bookingDoc.startedAt || null,
-                        arrivedAt: bookingDoc.arrivedAt || null,
-                        collectedAt: bookingDoc.collectedAt || null,
-                        sampleTransitStartedAt: bookingDoc.sampleTransitStartedAt || null,
-                        sampleDeliveredToLabAt: bookingDoc.sampleDeliveredToLabAt || null,
-                        depositedAt: bookingDoc.depositedAt || null
-                    },
-                    reportFile: bookingDoc.reportFile || null,
-                    patientReports: bookingDoc.patientReports || [],
-                    patientsWithReports,
-                    isAllReportsUploaded: bookingDoc.status === 'Completed',
-                    hasAnyReport: (bookingDoc.patientReports && bookingDoc.patientReports.length > 0) || Boolean(bookingDoc.reportFile),
-                    createdAt: bookingDoc.createdAt,
-                    updatedAt: bookingDoc.updatedAt
+        if (bookingDoc) {
+            const patientsWithReports = (bookingDoc.patients || []).map(p => {
+                const matchedReport = (bookingDoc.patientReports || []).find(
+                    pr => String(pr.patientId) === String(p.patientId)
+                );
+                return {
+                    patientId: p.patientId,
+                    name: p.name,
+                    age: p.age,
+                    gender: p.gender,
+                    relation: p.relation,
+                    hasReport: Boolean(matchedReport?.reportFile || p.medicalReport),
+                    reportUrl: matchedReport?.reportFile || p.medicalReport || null
                 };
-            }
+            });
+
+            convertedBooking = {
+                _id: bookingDoc._id,
+                bookingId: bookingDoc.bookingId,
+                status: bookingDoc.status,
+                collectionType: bookingDoc.collectionType,
+                appointmentDate: bookingDoc.appointmentDate,
+                appointmentTime: bookingDoc.appointmentTime,
+                paymentMethod: bookingDoc.paymentMethod,
+                paymentStatus: bookingDoc.paymentStatus,
+                paymentDetails: bookingDoc.paymentDetails || null,
+                pickupOtp: bookingDoc.tracking?.otp || null,
+                phlebotomist: bookingDoc.phlebotomistId || null,
+                items: bookingDoc.items || { tests: [], packages: [] },
+                billSummary: bookingDoc.billSummary || {},
+                timestamps: {
+                    startedAt: bookingDoc.startedAt || null,
+                    arrivedAt: bookingDoc.arrivedAt || null,
+                    collectedAt: bookingDoc.collectedAt || null,
+                    sampleTransitStartedAt: bookingDoc.sampleTransitStartedAt || null,
+                    sampleDeliveredToLabAt: bookingDoc.sampleDeliveredToLabAt || null,
+                    depositedAt: bookingDoc.depositedAt || null
+                },
+                reportFile: bookingDoc.reportFile || null,
+                patientReports: bookingDoc.patientReports || [],
+                patientsWithReports,
+                isAllReportsUploaded: bookingDoc.status === 'Completed',
+                hasAnyReport: (bookingDoc.patientReports && bookingDoc.patientReports.length > 0) || Boolean(bookingDoc.reportFile),
+                createdAt: bookingDoc.createdAt,
+                updatedAt: bookingDoc.updatedAt
+            };
         }
 
         // 4. End-to-End Prescription + Booking Timeline Builder
@@ -4226,7 +4743,6 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
 
         const allSteps = [...prescriptionSteps, ...bookingSteps];
 
-        // Resolve Active Key across both Prescription Request & Converted Booking
         let activeKey = request.status;
         if (request.status === 'Pending Payment') {
             activeKey = 'Bill Generated';
@@ -4278,7 +4794,7 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
                 ...request,
                 requestedTests: enrichedRequestedTests,
                 requestedTestsCount: enrichedRequestedTests.length,
-                tests: enrichedRequestedTests, // Convenience alias
+                tests: enrichedRequestedTests,
                 billingSummary,
                 convertedBooking,
                 reports: convertedBooking
@@ -4312,7 +4828,6 @@ const getUserLabPrescriptionRequestDetails = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // Helper: Maps LabPrescriptionRequest.verifiedBill.items into LabBooking.items.{tests, packages}
 const mapVerifiedBillToBookingItems = async (request) => {
     const bill = request.verifiedBill || {};
@@ -4415,11 +4930,14 @@ const mapVerifiedBillToBookingItems = async (request) => {
     return { tests, packages };
 };
 
-// 4. PAY AND CONVERT LAB REQUEST
+// =========================================================================
+// 3. PAY AND CONVERT LAB REQUEST (Saves direct bookingId & bookingCode link)
+// @route   POST /user/labs/prescription-request/pay-confirm
+// =========================================================================
 const payAndConfirmLabRequest = async (req, res) => {
     try {
         const { requestId, paymentMethod = 'Online' } = req.body;
-        const userId = req.user.id;
+        const userId = req.user.id || req.user._id;
 
         const isObjectId = mongoose.Types.ObjectId.isValid(requestId);
         const query = { userId };
@@ -4462,7 +4980,7 @@ const payAndConfirmLabRequest = async (req, res) => {
             isManualUpload: true
         });
 
-        // 🚨 FIX: Properly map verifiedBill.items into LabBooking.items
+        // Properly map verifiedBill.items into LabBooking.items
         const mappedItems = await mapVerifiedBillToBookingItems(request);
 
         const finalBooking = await LabBooking.create({
@@ -4491,6 +5009,8 @@ const payAndConfirmLabRequest = async (req, res) => {
         });
 
         request.status = 'Paid';
+        request.bookingId = finalBooking._id;
+        request.bookingCode = finalBooking.bookingId;
         await request.save();
 
         try {
@@ -4516,10 +5036,13 @@ const payAndConfirmLabRequest = async (req, res) => {
 
 
 
-// 5. VERIFY LAB PRESCRIPTION PAYMENT SIGNATURE
+// =========================================================================
+// 4. VERIFY LAB PRESCRIPTION PAYMENT SIGNATURE (Saves direct bookingId & bookingCode link)
+// @route   POST /user/labs/prescription-request/verify-payment
+// =========================================================================
 const verifyLabPrescriptionPayment = async (req, res) => {
     try {
-        const userId = req.user.id;
+        const userId = req.user.id || req.user._id;
         const {
             appointmentId,
             requestId,
@@ -4591,12 +5114,12 @@ const verifyLabPrescriptionPayment = async (req, res) => {
             isManualUpload: true
         });
 
-        // 🚨 FIX: Properly map verifiedBill.items into LabBooking.items
+        // Properly map verifiedBill.items into LabBooking.items
         const mappedItems = await mapVerifiedBillToBookingItems(request);
 
         const finalBooking = await LabBooking.create({
             bookingId: `ORD-RX-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-            userId: req.user.id,
+            userId,
             labId: request.labId,
             patients: request.patients,
             prescriptionId: presc._id,
@@ -4621,6 +5144,8 @@ const verifyLabPrescriptionPayment = async (req, res) => {
         });
 
         request.status = 'Paid';
+        request.bookingId = finalBooking._id;
+        request.bookingCode = finalBooking.bookingId;
         await request.save();
 
         try {
