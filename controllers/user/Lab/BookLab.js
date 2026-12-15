@@ -1981,6 +1981,8 @@ const getMyBookings = async (req, res) => {
                 pickupOtp: b.tracking?.otp || null,
                 isAllReportsUploaded: b.status === 'Completed',
                 hasAnyReport: (b.patientReports && b.patientReports.length > 0) || Boolean(b.reportFile),
+                reportIsReady: Boolean(b.reportIsReady || b.status === 'Report Generated' || b.status === 'Completed'),
+                reportReadyAt: b.reportReadyAt || null,
                 createdAt: b.createdAt
             };
         });
@@ -2000,6 +2002,7 @@ const getMyBookings = async (req, res) => {
     }
 };
 
+
 // =========================================================================
 // 2. GET FULL BOOKING DETAILS WITH DYNAMIC TIMELINE TRACKING
 // @route   GET /user/labs/details/:id/track
@@ -2017,7 +2020,7 @@ const getBookingDetails = async (req, res) => {
         };
 
         const booking = await LabBooking.findOne(query)
-            .populate('labId', 'name address city state phone profileImage email location isHomeCollectionAvailable is24x7')
+            .populate('labId', 'name address city state phone profileImage email location isHomeCollectionAvailable isRapidServiceAvailable is24x7')
             .populate('phlebotomistId', 'name phone vehicleNumber vehicleType profilePic status location')
             .populate('items.tests.testId', 'testName mainCategory sampleType reportTime discountPrice amount parameters')
             .populate('items.packages.packageId', 'packageName mainCategory sampleTypes reportTime offerPrice mrp tests')
@@ -2134,7 +2137,7 @@ const getBookingDetails = async (req, res) => {
                 key: 'Report Generated', 
                 title: 'Report Generated', 
                 desc: 'Results recorded by laboratory pathologist.', 
-                timestamp: null 
+                timestamp: booking.reportReadyAt || null 
             },
             { 
                 key: 'Completed', 
@@ -2191,7 +2194,9 @@ const getBookingDetails = async (req, res) => {
                 reportFile: booking.reportFile,
                 patientReports: booking.patientReports || [],
                 patientsWithReports,
-                isAllReportsUploaded: booking.status === 'Completed'
+                isAllReportsUploaded: booking.status === 'Completed',
+                reportIsReady: Boolean(booking.reportIsReady || booking.status === 'Report Generated' || booking.status === 'Completed'),
+                reportReadyAt: booking.reportReadyAt || null
             }
         });
 

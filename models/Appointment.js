@@ -268,17 +268,28 @@ const appointmentSchema = new mongoose.Schema({
     // --- CLINIC LAB REFERRAL ---
     clinicLabReferral: {
     labId: { type: mongoose.Schema.Types.ObjectId, ref: 'Lab', default: null },
-    tests: [{
-        testId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabTest', default: null },
-        packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabPackage', default: null },
-        itemType: { type: String, enum: ['LabTest', 'LabPackage', 'Manual'], default: 'LabTest' },
-        name: { type: String, required: true },
-        price: { type: Number, default: 0 },
-        instructions: { type: String, default: "" },
-        isAvailable: { type: Boolean, default: true },
-        isTicked: { type: Boolean, default: true },
-        testNote: { type: String, default: "" }
-    }],
+  tests: [{
+            testId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabTest', default: null },
+            packageId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabPackage', default: null },
+            itemType: { type: String, enum: ['LabTest', 'LabPackage', 'Manual'], default: 'LabTest' },
+            name: { type: String, required: true },
+            nameOfTest: { type: String, default: "" },
+            Vial: { type: String, default: "" },
+            sampleQuantity: { type: String, default: "" },
+            price: { type: Number, default: 0 },
+            instructions: { type: String, default: "" },
+            isAvailable: { type: Boolean, default: true },
+            isTicked: { type: Boolean, default: true },
+            testNote: { type: String, default: "" }
+        }],
+        nameOfTest: { type: String, default: "" },
+        Vial: { type: String, default: "" },
+        sampleQuantity: { type: String, default: "" },
+        sampleDetails: [{
+            nameOfTest: { type: String, default: "" },
+            Vial: { type: String, default: "" },
+            sampleQuantity: { type: String, default: "" }
+        }],
     notes: { type: String, default: "" },
     testNote: { type: String, default: "" },
     priority: { type: String, enum: ['Routine', 'Urgent', 'Emergency'], default: 'Routine' },
@@ -291,6 +302,8 @@ const appointmentSchema = new mongoose.Schema({
     rejectionReason: { type: String, default: "" },
     respondedAt: { type: Date, default: null },
     sampleCollectedAt: { type: Date, default: null },
+    reportIsReady: { type: Boolean, default: false },
+    reportReadyAt: { type: Date, default: null },
 
     // 👇 Sample Collection Mode & Scheduling ('Sample-Collected' vs 'Scheduled-Later' -> 'clinicVisit' / 'homeCollection')
     collectionMode: {

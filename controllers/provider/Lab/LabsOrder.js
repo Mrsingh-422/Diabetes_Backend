@@ -9,6 +9,7 @@ const LabTest = require('../../../models/LabTest');
 const LabPackage = require('../../../models/LabPackage');
 const MasterLabPackage = require('../../../models/MasterLabPackage');
 const Driver = require('../../../models/Driver');
+const Lab = require('../../../models/Lab');
 const PDFDocument = require('pdfkit');
 const moment = require('moment');
 const fs = require('fs');
@@ -18,6 +19,566 @@ const { sendPushNotification } = require('../../../utils/notification');
 const { deleteFile } = require('../../../utils/fileHandler');
 const NoShowConfig = require('../../../models/NoShowConfig');
 
+
+
+// Helper: Extract & Normalize nameOfTest, Vial, sampleQuantity for LabBooking / Appointment
+const extractLabBookingSampleFields = (body = {}, existing = {}) => {
+    let rawSampleDetails = body.sampleDetails ?? body.samples ?? null;
+    if (typeof rawSampleDetails === 'string') {
+        try { rawSampleDetails = JSON.parse(rawSampleDetails); } catch (e) { rawSampleDetails = null; }
+    }
+
+    let normalizedSampleDetails = Array.isArray(existing.sampleDetails)
+        ? existing.sampleDetails.map((s) => (typeof s.toObject === 'function' ? s.toObject() : { ...s }))
+        : [];
+
+    if (Array.isArray(rawSampleDetails)) {
+        normalizedSampleDetails = rawSampleDetails
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({
+                nameOfTest: String(item.nameOfTest ?? item.testName ?? item.name ?? '').trim(),
+                Vial: String(item.Vial ?? item.vial ?? '').trim(),
+                sampleQuantity: String(item.sampleQuantity ?? '').trim()
+            }));
+    }
+
+    const rawNameOfTest = body.nameOfTest !== undefined ? body.nameOfTest : undefined;
+    const rawVial = body.Vial !== undefined ? body.Vial : body.vial;
+    const rawSampleQty = body.sampleQuantity !== undefined ? body.sampleQuantity : undefined;
+
+    let nameOfTest = rawNameOfTest !== undefined
+        ? String(rawNameOfTest).trim()
+        : (existing.nameOfTest || '');
+
+    let Vial = rawVial !== undefined
+        ? String(rawVial).trim()
+        : (existing.Vial || '');
+
+    let sampleQuantity = rawSampleQty !== undefined
+        ? String(rawSampleQty).trim()
+        : (existing.sampleQuantity || '');
+
+    if (normalizedSampleDetails.length > 0) {
+        if (!nameOfTest && rawNameOfTest === undefined) {
+            nameOfTest = normalizedSampleDetails.map((s) => s.nameOfTest).filter(Boolean).join(', ');
+        }
+        if (!Vial && rawVial === undefined) {
+            Vial = normalizedSampleDetails.map((s) => s.Vial).filter(Boolean).join(', ');
+        }
+        if (!sampleQuantity && rawSampleQty === undefined) {
+            sampleQuantity = normalizedSampleDetails.map((s) => s.sampleQuantity).filter(Boolean).join(', ');
+        }
+    }
+
+    return {
+        nameOfTest,
+        Vial,
+        sampleQuantity,
+        sampleDetails: normalizedSampleDetails
+    };
+};
+
+// @desc    Schedule Lab Test / Sample Collection (Lab, Clinic-Lab & Driver)
+// @route   PATCH /provider/labs/schedule-collection/:orderId
+// @access  Private (Lab / clinic-lab / driver)
+const scheduleLabCollection = async (req, res) => {
+    try {
+        const userRole = String(req.user?.role || '');
+        const isDriver = userRole.toLowerCase() === 'driver';
+        const isLabOrClinicLab = ['Lab', 'clinic-lab'].includes(userRole);
+
+        if (!isLabOrClinicLab && !isDriver) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: Only Lab, Clinic Lab, or Lab Driver accounts can schedule test collections."
+            });
+        }
+
+        if (isDriver && (req.user.vendorType !== 'Lab' || !req.user.vendorId)) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: Only Lab drivers / phlebotomists can schedule lab tests."
+            });
+        }
+
+        const { orderId } = req.params;
+        const body = req.body || {};
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId parameter is required." });
+        }
+
+        const labObjectId = isDriver
+            ? new mongoose.Types.ObjectId(String(req.user.vendorId))
+            : new mongoose.Types.ObjectId(String(req.user._id || req.user.id));
+
+        // If Driver is calling, resolve their parent Lab (Lab or clinic-lab) for order lookup
+        let effectiveUser = req.user;
+        if (isDriver) {
+            const parentLab = await Lab.findById(labObjectId)
+                .select('_id role isClinic clinicId')
+                .lean();
+
+            if (!parentLab) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Associated Lab account for this driver was not found."
+                });
+            }
+
+            effectiveUser = {
+                _id: parentLab._id,
+                id: String(parentLab._id),
+                role: parentLab.role,
+                isClinic: parentLab.isClinic,
+                clinicId: parentLab.clinicId
+            };
+        }
+
+        const resolved = await resolveLabOrderForAssignment(orderId, effectiveUser);
+
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
+            });
+        }
+
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({ success: false, message: "Lab order not found." });
+        }
+
+        const now = new Date();
+        const targetDateInput = body.scheduledDate || body.appointmentDate;
+        const targetTimeInput = body.scheduledTime || body.appointmentTime;
+        const currentDriverId = isDriver ? String(req.user._id || req.user.id) : null;
+
+        // --- CASE 1: Clinic-Lab Doctor Referral (Appointment.clinicLabReferral) ---
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            if (!appt.clinicLabReferral) appt.clinicLabReferral = { tests: [] };
+
+            // Driver ownership check: prevent editing another driver's assigned referral
+            if (
+                isDriver &&
+                appt.clinicLabReferral.phlebotomistId &&
+                String(appt.clinicLabReferral.phlebotomistId) !== currentDriverId
+            ) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Access Denied: This lab referral is assigned to another phlebotomist."
+                });
+            }
+
+            if (['Cancelled', 'Report-Ready'].includes(appt.clinicLabReferral.status)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot schedule test. Referral status is already '${appt.clinicLabReferral.status}'.`
+                });
+            }
+
+            const sampleFields = extractLabBookingSampleFields(body, appt.clinicLabReferral);
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || labObjectId;
+            appt.clinicLabReferral.acceptanceStatus = 'Accepted';
+            appt.clinicLabReferral.respondedAt = appt.clinicLabReferral.respondedAt || now;
+            appt.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+            appt.clinicLabReferral.Vial = sampleFields.Vial;
+            appt.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+            appt.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
+
+            if (Array.isArray(appt.clinicLabReferral.tests) && appt.clinicLabReferral.tests.length > 0) {
+                appt.clinicLabReferral.tests.forEach((t) => {
+                    const tName = String(t.name || '').trim().toLowerCase();
+                    const matchedDetail = sampleFields.sampleDetails.find(
+                        (s) => s.nameOfTest && s.nameOfTest.toLowerCase() === tName
+                    );
+                    if (matchedDetail) {
+                        t.nameOfTest = matchedDetail.nameOfTest;
+                        t.Vial = matchedDetail.Vial;
+                        t.sampleQuantity = matchedDetail.sampleQuantity;
+                    } else if (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tName) {
+                        t.nameOfTest = sampleFields.nameOfTest;
+                        t.Vial = sampleFields.Vial;
+                        t.sampleQuantity = sampleFields.sampleQuantity;
+                    }
+                });
+            }
+
+            if (targetDateInput) {
+                const parsedDate = moment(targetDateInput, ['YYYY-MM-DD', moment.ISO_8601], true);
+                if (!parsedDate.isValid()) {
+                    return res.status(400).json({ success: false, message: "Invalid scheduledDate format. Use YYYY-MM-DD." });
+                }
+                appt.clinicLabReferral.scheduledDate = parsedDate.toDate();
+            }
+            if (targetTimeInput) {
+                appt.clinicLabReferral.scheduledTime = String(targetTimeInput).trim();
+            }
+
+            const rawMode = String(body.collectionMode || '').trim().toLowerCase();
+            if (['sample-collected', 'samplecollected', 'collected'].includes(rawMode)) {
+                appt.clinicLabReferral.collectionMode = 'Sample-Collected';
+                appt.clinicLabReferral.status = 'Sample-Collected';
+                appt.clinicLabReferral.sampleCollectedAt = now;
+            } else if (targetDateInput || targetTimeInput) {
+                appt.clinicLabReferral.collectionMode = 'Scheduled-Later';
+                appt.clinicLabReferral.status = 'Scheduled';
+            }
+
+            if (body.collectionType) {
+                const normType = String(body.collectionType).trim().toLowerCase();
+                appt.clinicLabReferral.collectionType = ['homecollection', 'home collection', 'home-collection', 'home'].includes(normType)
+                    ? 'homeCollection'
+                    : 'clinicVisit';
+            }
+
+            if (body.notes !== undefined) {
+                appt.clinicLabReferral.notes = String(body.notes).trim();
+            }
+
+            appt.markModified('clinicLabReferral');
+            await appt.save();
+
+            return res.status(200).json({
+                success: true,
+                message: `Clinic lab test scheduled successfully for #${appt.bookingId}.`,
+                data: appt
+            });
+        }
+
+        // --- CASE 2: Standard / Prescription LabBooking ---
+        const booking = resolved.booking;
+
+        // Driver ownership check: allow if assigned to this driver or unassigned
+        if (
+            isDriver &&
+            booking.phlebotomistId &&
+            String(booking.phlebotomistId) !== currentDriverId
+        ) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: This lab order is assigned to another phlebotomist."
+            });
+        }
+
+        if (['Cancelled', 'Completed', 'No-Show'].includes(booking.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot schedule test. Order #${booking.bookingId} is already '${booking.status}'.`
+            });
+        }
+
+        const sampleFields = extractLabBookingSampleFields(body, booking);
+
+        booking.nameOfTest = sampleFields.nameOfTest;
+        booking.Vial = sampleFields.Vial;
+        booking.sampleQuantity = sampleFields.sampleQuantity;
+        booking.sampleDetails = sampleFields.sampleDetails;
+
+        if (Array.isArray(booking.items?.tests) && booking.items.tests.length > 0) {
+            booking.items.tests.forEach((t) => {
+                const tName = String(t.name || '').trim().toLowerCase();
+                const matched = sampleFields.sampleDetails.find(
+                    (s) => s.nameOfTest && s.nameOfTest.toLowerCase() === tName
+                );
+                if (matched) {
+                    t.nameOfTest = matched.nameOfTest;
+                    t.Vial = matched.Vial;
+                    t.sampleQuantity = matched.sampleQuantity;
+                } else if (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tName) {
+                    t.nameOfTest = sampleFields.nameOfTest;
+                    t.Vial = sampleFields.Vial;
+                    t.sampleQuantity = sampleFields.sampleQuantity;
+                }
+            });
+        }
+
+        if (targetDateInput) {
+            const parsedDate = moment(targetDateInput, ['YYYY-MM-DD', moment.ISO_8601], true);
+            if (!parsedDate.isValid()) {
+                return res.status(400).json({ success: false, message: "Invalid scheduledDate/appointmentDate format. Use YYYY-MM-DD." });
+            }
+            booking.appointmentDate = parsedDate.toDate();
+        }
+
+        if (targetTimeInput) {
+            booking.appointmentTime = String(targetTimeInput).trim();
+        }
+
+        if (body.collectionType) {
+            const rawCT = String(body.collectionType).trim().toLowerCase();
+            if (['home collection', 'homecollection', 'home-collection', 'home'].includes(rawCT)) {
+                booking.collectionType = 'Home Collection';
+            } else if (['visit lab', 'visitlab', 'clinicvisit', 'walk-in', 'lab visit'].includes(rawCT)) {
+                booking.collectionType = 'Visit Lab';
+            }
+        }
+
+        const rawMode = String(body.collectionMode || '').trim().toLowerCase();
+        if (['sample-collected', 'samplecollected', 'collected'].includes(rawMode)) {
+            booking.status = 'Sample Collected';
+            booking.collectedAt = booking.collectedAt || now;
+        } else if (booking.status === 'Pending') {
+            booking.status = 'Confirmed';
+        }
+
+        const targetPhlebotomistId = body.phlebotomistId || body.driverId;
+        if (targetPhlebotomistId) {
+            if (!isStrictObjectId(String(targetPhlebotomistId))) {
+                return res.status(400).json({ success: false, message: "Invalid phlebotomistId format." });
+            }
+
+            if (isDriver && String(targetPhlebotomistId).trim() !== currentDriverId) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Drivers cannot assign orders to another phlebotomist."
+                });
+            }
+
+            const allowedVendorIds = [labObjectId];
+            if (effectiveUser.clinicId && isStrictObjectId(String(effectiveUser.clinicId))) {
+                allowedVendorIds.push(new mongoose.Types.ObjectId(String(effectiveUser.clinicId)));
+            }
+            const driver = await Driver.findOne({
+                _id: new mongoose.Types.ObjectId(String(targetPhlebotomistId).trim()),
+                vendorId: { $in: allowedVendorIds },
+                vendorType: 'Lab',
+                isActive: true
+            });
+            if (!driver || driver.status === 'Offline') {
+                return res.status(400).json({ success: false, message: "Phlebotomist not found or is currently Offline." });
+            }
+            booking.phlebotomistId = driver._id;
+            if (booking.status !== 'Sample Collected') {
+                booking.status = 'Phlebotomist Assigned';
+            }
+            if (!booking.tracking || !booking.tracking.otp) {
+                booking.tracking = { otp: Math.floor(100000 + Math.random() * 900000).toString() };
+            }
+            await Driver.findByIdAndUpdate(driver._id, { $set: { status: 'Busy' } });
+        }
+
+        booking.markModified('items');
+        await booking.save();
+
+        if (booking.userId) {
+            try {
+                await sendPushNotification(
+                    booking.userId,
+                    'user',
+                    "Lab Test Scheduled",
+                    `Your lab test (${booking.nameOfTest || booking.bookingId}) has been scheduled for ${moment(booking.appointmentDate).format('DD MMM YYYY')} at ${booking.appointmentTime}.`,
+                    { bookingId: booking._id.toString(), orderId: booking.bookingId, type: 'lab_test_scheduled' }
+                );
+            } catch (e) {}
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: `Lab test scheduled successfully for #${booking.bookingId}.`,
+            data: booking
+        });
+
+    } catch (error) {
+        console.error("scheduleLabCollection Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Mark Sample Collected (Only Standalone Lab & Lab Driver - Lab Visit or Home Collection)
+// @route   PATCH /provider/labs/sample-collected/:orderId
+// @access  Private (Lab / driver)
+const collectLabSample = async (req, res) => {
+    try {
+        const userRole = String(req.user?.role || '');
+        const isDriver = userRole.toLowerCase() === 'driver';
+        const isLab = userRole === 'Lab';
+
+        if (!isLab && !isDriver) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: Only standalone Lab or Lab Driver accounts can mark sample collection."
+            });
+        }
+
+        if (isDriver && (req.user.vendorType !== 'Lab' || !req.user.vendorId)) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: Only Lab drivers / phlebotomists can mark lab sample collection."
+            });
+        }
+
+        const { orderId } = req.params;
+        const body = req.body || {};
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "orderId parameter is required." });
+        }
+
+        const labObjectId = isDriver
+            ? new mongoose.Types.ObjectId(String(req.user.vendorId))
+            : new mongoose.Types.ObjectId(String(req.user._id || req.user.id));
+
+        let effectiveUser = req.user;
+        if (isDriver) {
+            const parentLab = await Lab.findById(labObjectId)
+                .select('_id name role isClinic')
+                .lean();
+
+            if (!parentLab) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Associated Lab account for this driver was not found."
+                });
+            }
+
+            if (parentLab.role === 'clinic-lab' || parentLab.isClinic) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Access Denied: Clinic-Lab drivers cannot use this endpoint."
+                });
+            }
+
+            effectiveUser = {
+                _id: parentLab._id,
+                id: String(parentLab._id),
+                name: parentLab.name,
+                role: parentLab.role,
+                isClinic: false,
+                clinicId: null
+            };
+        }
+
+        const resolved = await resolveLabOrderForAssignment(orderId, effectiveUser);
+
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
+            });
+        }
+
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking' || !resolved.booking) {
+            return res.status(404).json({ success: false, message: "Lab order not found." });
+        }
+
+        const now = new Date();
+        const currentDriverId = isDriver ? String(req.user._id || req.user.id) : null;
+        const booking = resolved.booking;
+
+        if (
+            isDriver &&
+            booking.phlebotomistId &&
+            String(booking.phlebotomistId) !== currentDriverId
+        ) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: This lab order is assigned to another phlebotomist."
+            });
+        }
+
+        if (['Cancelled', 'Completed', 'No-Show', 'Testing', 'Report Generated'].includes(booking.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot mark sample collected because order #${booking.bookingId} is already '${booking.status}'.`
+            });
+        }
+
+        // Optional OTP verification if passed
+        const storedBookingOtp = booking.tracking?.otp;
+        if (body.otp && storedBookingOtp && String(body.otp).trim() !== String(storedBookingOtp).trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid verification OTP for sample collection."
+            });
+        }
+
+        const sampleFields = extractLabBookingSampleFields(body, booking);
+
+        booking.nameOfTest = sampleFields.nameOfTest;
+        booking.Vial = sampleFields.Vial;
+        booking.sampleQuantity = sampleFields.sampleQuantity;
+        booking.sampleDetails = sampleFields.sampleDetails;
+
+        // Sync matching items inside booking.items.tests[]
+        if (Array.isArray(booking.items?.tests) && booking.items.tests.length > 0) {
+            booking.items.tests.forEach((t) => {
+                const tName = String(t.name || '').trim().toLowerCase();
+                const matched = sampleFields.sampleDetails.find(
+                    (s) => s.nameOfTest && s.nameOfTest.toLowerCase() === tName
+                );
+                if (matched) {
+                    t.nameOfTest = matched.nameOfTest;
+                    t.Vial = matched.Vial;
+                    t.sampleQuantity = matched.sampleQuantity;
+                } else if (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tName) {
+                    t.nameOfTest = sampleFields.nameOfTest;
+                    t.Vial = sampleFields.Vial;
+                    t.sampleQuantity = sampleFields.sampleQuantity;
+                }
+            });
+        }
+
+        if (body.collectionType) {
+            const rawCT = String(body.collectionType).trim().toLowerCase();
+            if (['home collection', 'homecollection', 'home-collection', 'home'].includes(rawCT)) {
+                booking.collectionType = 'Home Collection';
+            } else if (['visit lab', 'visitlab', 'clinicvisit', 'walk-in', 'lab visit'].includes(rawCT)) {
+                booking.collectionType = 'Visit Lab';
+            }
+        }
+
+        if (isDriver && !booking.phlebotomistId) {
+            booking.phlebotomistId = new mongoose.Types.ObjectId(currentDriverId);
+        }
+
+        booking.status = 'Sample Collected';
+        booking.collectedAt = booking.collectedAt || now;
+        if (!booking.arrivedAt && booking.collectionType === 'Home Collection') {
+            booking.arrivedAt = now;
+        }
+
+        booking.markModified('items');
+        await booking.save();
+
+        const actorName = isDriver ? (req.user.name || 'Phlebotomist') : (req.user.name || 'Diagnostic Lab');
+
+        if (booking.userId) {
+            try {
+                await sendPushNotification(
+                    booking.userId,
+                    'user',
+                    "Lab Sample Collected",
+                    `${actorName} has collected your diagnostic sample (${booking.nameOfTest || booking.bookingId}) for order #${booking.bookingId}.`,
+                    {
+                        bookingId: booking._id.toString(),
+                        orderId: booking.bookingId,
+                        status: 'Sample Collected',
+                        type: 'lab_sample_collected'
+                    }
+                );
+            } catch (e) {}
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: `Sample marked as 'Sample Collected' for #${booking.bookingId}.`,
+            collectedByRole: isDriver ? 'driver' : userRole,
+            status: booking.status,
+            sampleCollectedAt: booking.collectedAt,
+            sampleInfo: {
+                nameOfTest: booking.nameOfTest,
+                Vial: booking.Vial,
+                sampleQuantity: booking.sampleQuantity,
+                sampleDetails: booking.sampleDetails
+            },
+            data: booking
+        });
+    } catch (error) {
+        console.error("collectLabSample Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 // @desc    Get Lab Provider Dashboard Stats (Includes in-transit & delivered sample counters)
 // @route   GET /provider/labs/dashboard
@@ -76,6 +637,7 @@ const getLabStats = async (req, res) => {
     }
 };
 
+
 // =========================================================================
 // 1. GET ORDERS LIST (Lightweight / Card View Summary)
 // @route   GET /provider/labs/orders
@@ -133,7 +695,6 @@ const getOrders = async (req, res) => {
                 .lean()
         ]);
 
-        // 🌟 LIGHTWEIGHT MAPPING: Sirf Card ke kaam ki zaroori fields
         const formattedOrders = orders.map(order => {
             const testNames = (order.items?.tests || []).map(t => t.name || t.testId?.testName).filter(Boolean);
             const packageNames = (order.items?.packages || []).map(p => p.name || p.packageId?.packageName).filter(Boolean);
@@ -147,6 +708,10 @@ const getOrders = async (req, res) => {
                 status: order.status,
                 appointmentDate: order.appointmentDate,
                 appointmentTime: order.appointmentTime,
+                nameOfTest: order.nameOfTest || "",
+                Vial: order.Vial || "",
+                sampleQuantity: order.sampleQuantity || "",
+                sampleDetails: order.sampleDetails || [],
                 user: {
                     name: order.userId?.name || "Customer",
                     phone: order.userId?.phone || "",
@@ -158,7 +723,7 @@ const getOrders = async (req, res) => {
                 },
                 itemsSummary: {
                     totalItems: allItems.length,
-                    displayNames: allItems.slice(0, 2), // First 2 items list
+                    displayNames: allItems.slice(0, 2),
                     hasMore: allItems.length > 2
                 },
                 totalAmount: order.billSummary?.totalAmount || 0,
@@ -234,10 +799,26 @@ const handleOrderAction = async (req, res) => {
     try {
         const { action, reason } = req.body; 
         const status = action === 'Rejected' ? 'Cancelled' : 'Confirmed';
-        
+
+        const existingOrder = await LabBooking.findOne({ _id: req.params.orderId, labId: req.user.id });
+        if (!existingOrder) {
+            return res.status(404).json({ success: false, message: "Order not found." });
+        }
+
+        const sampleFields = extractLabBookingSampleFields(req.body || {}, existingOrder);
+
         const order = await LabBooking.findOneAndUpdate(
             { _id: req.params.orderId, labId: req.user.id },
-            { status, cancelReason: reason },
+            {
+                $set: {
+                    status,
+                    cancelReason: reason,
+                    nameOfTest: sampleFields.nameOfTest,
+                    Vial: sampleFields.Vial,
+                    sampleQuantity: sampleFields.sampleQuantity,
+                    sampleDetails: sampleFields.sampleDetails
+                }
+            },
             { new: true }
         );
         res.json({ success: true, message: `Order ${status} successfully`, data: order });
@@ -245,6 +826,7 @@ const handleOrderAction = async (req, res) => {
         res.status(500).json({ success: false, message: error.message }); 
     }
 };
+
 
 // Strict 24-char Hex ObjectId Checker (Prevents 12-char string BSON/CastError)
 const isStrictObjectId = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
@@ -339,7 +921,6 @@ const resolveLabOrderForAssignment = async (orderId, user) => {
 // @access  Private (Lab / clinic-lab)
 const assignStaff = async (req, res) => {
     try {
-        // Role guard: Allow both Standalone Lab & Clinic Lab
         if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
             return res.status(403).json({
                 success: false,
@@ -367,7 +948,6 @@ const assignStaff = async (req, res) => {
 
         const phlebotomistObjectId = new mongoose.Types.ObjectId(String(targetPhlebotomistId).trim());
 
-        // Support drivers registered under Lab _id OR parent Clinic _id (for clinic-lab)
         const allowedVendorIds = [labObjectId];
         if (req.user.clinicId && isStrictObjectId(String(req.user.clinicId))) {
             allowedVendorIds.push(new mongoose.Types.ObjectId(String(req.user.clinicId)));
@@ -418,9 +998,15 @@ const assignStaff = async (req, res) => {
             }
 
             const oldDriverId = appt.clinicLabReferral.phlebotomistId;
+            const sampleFields = extractLabBookingSampleFields(req.body || {}, appt.clinicLabReferral);
 
             appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || labObjectId;
             appt.clinicLabReferral.phlebotomistId = phlebotomistObjectId;
+            appt.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+            appt.clinicLabReferral.Vial = sampleFields.Vial;
+            appt.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+            appt.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
+
             if (!appt.clinicLabReferral.collectionType) {
                 appt.clinicLabReferral.collectionType = 'homeCollection';
             }
@@ -436,6 +1022,7 @@ const assignStaff = async (req, res) => {
                 appt.clinicLabReferral.homeCollectionTracking.otp = String(Math.floor(1000 + Math.random() * 9000));
             }
 
+            appt.markModified('clinicLabReferral');
             await appt.save();
             await Driver.findByIdAndUpdate(phlebotomistObjectId, { $set: { status: 'Busy' } });
 
@@ -467,10 +1054,15 @@ const assignStaff = async (req, res) => {
         }
 
         const oldPhlebotomistId = booking.phlebotomistId;
+        const sampleFields = extractLabBookingSampleFields(req.body || {}, booking);
 
         const updateFields = {
             phlebotomistId: phlebotomistObjectId,
-            status: 'Phlebotomist Assigned'
+            status: 'Phlebotomist Assigned',
+            nameOfTest: sampleFields.nameOfTest,
+            Vial: sampleFields.Vial,
+            sampleQuantity: sampleFields.sampleQuantity,
+            sampleDetails: sampleFields.sampleDetails
         };
 
         if (!booking.tracking || !booking.tracking.otp) {
@@ -532,6 +1124,7 @@ const assignStaff = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
 // @desc    Lab Provider updates test progress status ('Sample Delivered to Lab', 'Testing', 'Report Generated')
 // @route   PATCH /provider/labs/update-progress/:orderId
 // @access  Private (Lab)
@@ -568,15 +1161,24 @@ const updateProgressStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: "Booking not found or unauthorized." });
         }
 
+        const sampleFields = extractLabBookingSampleFields(req.body || {}, booking);
+        booking.nameOfTest = sampleFields.nameOfTest;
+        booking.Vial = sampleFields.Vial;
+        booking.sampleQuantity = sampleFields.sampleQuantity;
+        booking.sampleDetails = sampleFields.sampleDetails;
+
         booking.status = status;
         if (status === 'Sample Delivered to Lab') {
             booking.sampleDeliveredToLabAt = new Date();
+        }
+        if (status === 'Report Generated' || status === 'Completed') {
+            booking.reportIsReady = true;
+            booking.reportReadyAt = booking.reportReadyAt || new Date();
         }
         await booking.save();
 
         const labName = req.user?.name || "Diagnostic Lab";
 
-        // Patient Notification
         if (booking.userId) {
             try {
                 let title = `🔬 Lab Testing Update: ${booking.bookingId}`;
@@ -617,6 +1219,213 @@ const updateProgressStatus = async (req, res) => {
     } catch (error) {
         console.error("Update Progress Status Error:", error);
         res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// @desc    Mark Report Ready (Unified API for Standalone Lab & Clinic-Lab)
+// @route   PATCH /provider/labs/report-ready/:orderId
+// @access  Private (Lab / clinic-lab)
+const markReportReady = async (req, res) => {
+    try {
+        if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
+            return res.status(403).json({
+                success: false,
+                message: "Access Denied: Only Lab or Clinic Lab accounts can update report ready status."
+            });
+        }
+
+        const { orderId } = req.params;
+        const body = req.body || {};
+
+        if (!orderId) {
+            return res.status(400).json({
+                success: false,
+                message: "orderId parameter is required."
+            });
+        }
+
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
+            });
+        }
+
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({
+                success: false,
+                message: "Lab order not found."
+            });
+        }
+
+        const rawReady = body.reportIsReady !== undefined ? body.reportIsReady : true;
+        const isReadyBool = rawReady === true || rawReady === 'true' || rawReady === 1 || rawReady === '1';
+        const now = new Date();
+        const labName = req.user?.name || "Diagnostic Lab";
+
+        // --- CASE 1: Clinic-Lab Doctor Referral (Appointment.clinicLabReferral) ---
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            if (!appt.clinicLabReferral || appt.clinicLabReferral.status === 'None') {
+                return res.status(400).json({
+                    success: false,
+                    message: "No lab referral request found on this appointment."
+                });
+            }
+
+            if (
+                appt.clinicLabReferral.acceptanceStatus === 'Rejected' ||
+                appt.clinicLabReferral.status === 'Cancelled' ||
+                ['Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'].includes(appt.status)
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot update report status because appointment/referral is '${appt.clinicLabReferral.status}'.`
+                });
+            }
+
+            const labObjectId = new mongoose.Types.ObjectId(req.user._id || req.user.id);
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || labObjectId;
+            appt.clinicLabReferral.acceptanceStatus = 'Accepted';
+            appt.clinicLabReferral.respondedAt = appt.clinicLabReferral.respondedAt || now;
+
+            if (isReadyBool) {
+                appt.clinicLabReferral.status = 'Report-Ready';
+                appt.clinicLabReferral.reportIsReady = true;
+                appt.clinicLabReferral.reportReadyAt = appt.clinicLabReferral.reportReadyAt || now;
+            } else {
+                const fallbackStatus = ['Sent', 'Scheduled', 'Sample-Collected'].includes(body.status)
+                    ? body.status
+                    : 'Sample-Collected';
+                appt.clinicLabReferral.status = fallbackStatus;
+                appt.clinicLabReferral.reportIsReady = false;
+                appt.clinicLabReferral.reportReadyAt = null;
+            }
+
+            if (body.notes !== undefined) {
+                appt.clinicLabReferral.notes = String(body.notes).trim();
+            }
+
+            appt.markModified('clinicLabReferral');
+            await appt.save();
+
+            const notifyDoctorId = appt.clinicLabReferral.sentBy || appt.doctorId;
+
+            if (isReadyBool) {
+                Promise.allSettled([
+                    appt.userId
+                        ? sendPushNotification(
+                            appt.userId,
+                            'user',
+                            "📄 Lab Report Ready!",
+                            `Your lab test report for appointment #${appt.bookingId} is now ready.`,
+                            {
+                                appointmentId: String(appt._id),
+                                bookingId: String(appt.bookingId || ''),
+                                reportIsReady: "true",
+                                status: "Report-Ready",
+                                type: 'CLINIC_LAB_REPORT_READY'
+                            }
+                        )
+                        : Promise.resolve(),
+                    notifyDoctorId
+                        ? sendPushNotification(
+                            notifyDoctorId,
+                            'doctor',
+                            "Lab Report Ready",
+                            `${labName} marked the lab report ready for patient #${appt.bookingId}.`,
+                            {
+                                appointmentId: String(appt._id),
+                                bookingId: String(appt.bookingId || ''),
+                                reportIsReady: "true",
+                                status: "Report-Ready",
+                                type: 'CLINIC_LAB_REPORT_READY'
+                            }
+                        )
+                        : Promise.resolve()
+                ]).catch(() => {});
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: isReadyBool
+                    ? `Report marked as ready ('Report-Ready') for #${appt.bookingId}.`
+                    : `Report ready status reverted to '${appt.clinicLabReferral.status}' for #${appt.bookingId}.`,
+                role: req.user.role,
+                status: appt.clinicLabReferral.status,
+                reportIsReady: appt.clinicLabReferral.reportIsReady,
+                reportReadyAt: appt.clinicLabReferral.reportReadyAt,
+                data: appt
+            });
+        }
+
+        // --- CASE 2: Standard / Prescription LabBooking ---
+        const booking = resolved.booking;
+
+        if (['Cancelled', 'No-Show'].includes(booking.status)) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot mark report ready because order #${booking.bookingId} is '${booking.status}'.`
+            });
+        }
+
+        if (isReadyBool) {
+            booking.status = booking.status === 'Completed' ? 'Completed' : 'Report Generated';
+            booking.reportIsReady = true;
+            booking.reportReadyAt = booking.reportReadyAt || now;
+        } else {
+            const fallbackStatus = ['Testing', 'Sample Delivered to Lab', 'Sample Deposited'].includes(body.status)
+                ? body.status
+                : 'Testing';
+            booking.status = fallbackStatus;
+            booking.reportIsReady = false;
+            booking.reportReadyAt = null;
+        }
+
+        if (body.reportFile && typeof body.reportFile === 'string' && body.reportFile.trim() !== '') {
+            booking.reportFile = body.reportFile.trim();
+        }
+
+        await booking.save();
+
+        if (isReadyBool && booking.userId) {
+            try {
+                await sendPushNotification(
+                    booking.userId,
+                    'user',
+                    `📄 Lab Report Ready: ${booking.bookingId}`,
+                    `${labName} has marked your diagnostic report for order #${booking.bookingId} as ready.`,
+                    {
+                        type: 'LAB_REPORT_READY',
+                        serviceType: 'Lab',
+                        bookingId: String(booking.bookingId),
+                        orderId: String(booking._id),
+                        reportIsReady: "true",
+                        status: String(booking.status),
+                        click_action: 'FLUTTER_NOTIFICATION_CLICK'
+                    }
+                );
+            } catch (e) {
+                console.error("Mark Report Ready Push Error:", e.message);
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: isReadyBool
+                ? `Report marked as ready ('${booking.status}') for #${booking.bookingId}.`
+                : `Report ready status reverted to '${booking.status}' for #${booking.bookingId}.`,
+            role: req.user.role,
+            status: booking.status,
+            reportIsReady: booking.reportIsReady,
+            reportReadyAt: booking.reportReadyAt,
+            data: booking
+        });
+    } catch (error) {
+        console.error("markReportReady Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -681,6 +1490,9 @@ const uploadReport = async (req, res) => {
             booking.status = 'Report Generated'; // Partial reports uploaded, wait for remaining
         }
 
+        booking.reportIsReady = true;
+        booking.reportReadyAt = booking.reportReadyAt || new Date();
+
         await booking.save();
 
         // 4. Notify Patient App
@@ -706,6 +1518,8 @@ const uploadReport = async (req, res) => {
             success: true,
             message: `Report for ${targetPatientName} uploaded successfully. (${reportsCount}/${totalPatientsCount} completed)`,
             bookingStatus: booking.status,
+            reportIsReady: booking.reportIsReady,
+            reportReadyAt: booking.reportReadyAt,
             patientReports: booking.patientReports,
             data: booking
         });
@@ -974,6 +1788,9 @@ const uploadClientGeneratedPDF = async (req, res) => {
             booking.status = 'Report Generated';
         }
 
+        booking.reportIsReady = true;
+        booking.reportReadyAt = booking.reportReadyAt || new Date();
+
         await booking.save();
 
         if (booking.userId) {
@@ -993,6 +1810,8 @@ const uploadClientGeneratedPDF = async (req, res) => {
             message: `Smart Report for ${targetPatientName} compiled successfully!`,
             reportUrl: cleanPdfPath,
             bookingStatus: booking.status,
+            reportIsReady: booking.reportIsReady,
+            reportReadyAt: booking.reportReadyAt,
             patientReports: booking.patientReports
         });
 
@@ -2298,6 +3117,8 @@ module.exports = {
     getOrders, 
     getOrderDetails,
     handleOrderAction, 
+    scheduleLabCollection,
+    collectLabSample,
     assignStaff, 
     updateProgressStatus, 
     uploadReport ,
@@ -2323,7 +3144,9 @@ module.exports = {
     reassignDriverStaff   ,
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
-    labWalkInNoShow
+    labWalkInNoShow,
+    markReportReady
+    
     
  
 };

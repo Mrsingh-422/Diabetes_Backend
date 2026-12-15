@@ -10,10 +10,12 @@ const {
     getOrderDetails, // 👈 Added 
     handleOrderAction, 
     assignStaff, 
+    scheduleLabCollection,
+    collectLabSample,
     updateProgressStatus, 
     uploadReport ,
     getReportData,            
-        uploadClientGeneratedPDF, 
+    uploadClientGeneratedPDF, 
     
     getReportTemplates,getReportTemplatesDropdown, // 👈 Added
     getReportTemplatesForBooking, // 👈 Added
@@ -30,7 +32,8 @@ const {
     reassignDriverStaff,
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
-    labWalkInNoShow
+    labWalkInNoShow,
+    markReportReady
 } = require('../../../controllers/provider/Lab/LabsOrder');
 
 // Base URL: /provider/labs
@@ -48,9 +51,15 @@ router.patch('/order-action/:orderId', protect('provider'), handleOrderAction);
 
 // Assign staff / phlebotomist
 router.patch('/assign-staff/:orderId', protect(['lab', 'clinic-lab']), assignStaff);
+// Schedule test & sample collection (Lab, Clinic-Lab & Driver)
+router.patch('/schedule-collection/:orderId', protect(['lab', 'clinic-lab', 'driver']), scheduleLabCollection);
+// Mark sample collected (Only Standalone Lab & Lab Driver)
+router.patch('/sample-collected/:orderId', protect(['lab', 'driver']), collectLabSample);
 
 // Update testing status
 router.patch('/update-progress/:orderId', protect('provider'), updateProgressStatus);
+// Mark report ready (Unified for Standalone Lab & Clinic-Lab)
+router.patch('/report-ready/:orderId', protect(['lab', 'clinic-lab']), markReportReady);
  
 // Upload report PDF
 router.post('/upload-report/:orderId', protect('provider'), labDocUploads, uploadReport);

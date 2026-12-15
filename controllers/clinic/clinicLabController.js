@@ -746,12 +746,18 @@ const getClinicLabDoctorReferrals = async (req, res) => {
                 rejectionReason: ref.rejectionReason || '',
                 respondedAt: ref.respondedAt || null,
                 sampleCollectedAt: ref.sampleCollectedAt || null,
+                reportIsReady: Boolean(ref.reportIsReady || ref.status === 'Report-Ready'),
+                reportReadyAt: ref.reportReadyAt || null,
 
                 // Sample Collection & Home Visit Schedule Info
                 collectionMode: ref.collectionMode || '',
                 collectionType: resolvedCollectionType,
                 scheduledDate: ref.scheduledDate || null,
                 scheduledTime: ref.scheduledTime || '',
+                nameOfTest: ref.nameOfTest || '',
+                Vial: ref.Vial || '',
+                sampleQuantity: ref.sampleQuantity || '',
+                sampleDetails: Array.isArray(ref.sampleDetails) ? ref.sampleDetails : [],
                 sampleAtHomeCharge,
                 collectionAddress: ref.collectionAddress || appt.address || null,
                 phlebotomist: ref.phlebotomistId || null,
@@ -856,11 +862,17 @@ const getClinicLabDoctorReferralById = async (req, res) => {
         const normalizedLabReferral = {
             ...ref,
             tests: normalizedTests,
+            nameOfTest: ref.nameOfTest || '',
+            Vial: ref.Vial || '',
+            sampleQuantity: ref.sampleQuantity || '',
+            sampleDetails: Array.isArray(ref.sampleDetails) ? ref.sampleDetails : [],
             testNote: ref.testNote || '',
             acceptanceStatus: ref.acceptanceStatus || 'Pending',
             rejectionReason: ref.rejectionReason || '',
             respondedAt: ref.respondedAt || null,
             sampleCollectedAt: ref.sampleCollectedAt || null,
+            reportIsReady: Boolean(ref.reportIsReady || ref.status === 'Report-Ready'),
+            reportReadyAt: ref.reportReadyAt || null,
 
             // Sample Collection & Home Visit Schedule Info
             collectionMode: ref.collectionMode || '',
@@ -904,6 +916,10 @@ const getClinicLabDoctorReferralById = async (req, res) => {
                     collectionType: normalizedLabReferral.collectionType,
                     scheduledDate: normalizedLabReferral.scheduledDate,
                     scheduledTime: normalizedLabReferral.scheduledTime,
+                    nameOfTest: normalizedLabReferral.nameOfTest,
+                    Vial: normalizedLabReferral.Vial,
+                    sampleQuantity: normalizedLabReferral.sampleQuantity,
+                    sampleDetails: normalizedLabReferral.sampleDetails,
                     collectionAddress: normalizedLabReferral.collectionAddress,
                     phlebotomist: normalizedLabReferral.phlebotomistId,
                     homeCollectionTracking: normalizedLabReferral.homeCollectionTracking,
@@ -916,6 +932,8 @@ const getClinicLabDoctorReferralById = async (req, res) => {
                     acceptanceStatus: normalizedLabReferral.acceptanceStatus,
                     rejectionReason: normalizedLabReferral.rejectionReason,
                     sampleCollectedAt: normalizedLabReferral.sampleCollectedAt,
+                    reportIsReady: normalizedLabReferral.reportIsReady,
+                    reportReadyAt: normalizedLabReferral.reportReadyAt,
                     priority: normalizedLabReferral.priority || 'Routine'
                 }
             }
@@ -924,6 +942,8 @@ const getClinicLabDoctorReferralById = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
 
 module.exports = {
     addClinicLab,

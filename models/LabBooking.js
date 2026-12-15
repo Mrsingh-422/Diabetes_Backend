@@ -52,6 +52,9 @@ const labBookingSchema = new mongoose.Schema({
             testId: { type: mongoose.Schema.Types.ObjectId, ref: 'LabTest' },
             price: Number,
             name: String,
+              nameOfTest: { type: String, default: "" },
+            Vial: { type: String, default: "" },
+            sampleQuantity: { type: String, default: "" },
             precaution: { type: String, default: "" }
         }],
         packages: [{
@@ -61,6 +64,18 @@ const labBookingSchema = new mongoose.Schema({
             precaution: { type: String, default: "" }
         }]
     },
+
+      nameOfTest: { type: String, default: "" },
+    Vial: { type: String, default: "" },
+    sampleQuantity: { type: String, default: "" },
+    sampleDetails: [{
+        nameOfTest: { type: String, default: "" },
+        Vial: { type: String, default: "" },
+        sampleQuantity: { type: String, default: "" }
+    }],
+    reportFile: { type: String, default: null }, // Link to PDF file
+    reportIsReady: { type: Boolean, default: false },
+    reportReadyAt: { type: Date, default: null },
 
     collectionType: { type: String, enum: ['Home Collection', 'Visit Lab'], required: true },
     address: {

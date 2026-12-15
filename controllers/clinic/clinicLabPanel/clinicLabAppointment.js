@@ -42,6 +42,63 @@ const buildIdQuery = (idParam) => {
 };
 
 // ==========================================
+// Helper: Extract & Normalize nameOfTest, Vial, sampleQuantity
+// ==========================================
+const extractLabSampleFields = (body = {}, existing = {}) => {
+    const rawSampleDetails = parseJsonField(body.sampleDetails ?? body.samples, null);
+
+    let normalizedSampleDetails = Array.isArray(existing.sampleDetails)
+        ? existing.sampleDetails.map((s) => (typeof s.toObject === 'function' ? s.toObject() : { ...s }))
+        : [];
+
+    if (Array.isArray(rawSampleDetails)) {
+        normalizedSampleDetails = rawSampleDetails
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({
+                nameOfTest: String(item.nameOfTest ?? item.testName ?? item.name ?? '').trim(),
+                Vial: String(item.Vial ?? item.vial ?? '').trim(),
+                sampleQuantity: String(item.sampleQuantity ?? '').trim()
+            }));
+    }
+
+    const rawNameOfTest = body.nameOfTest !== undefined ? body.nameOfTest : undefined;
+    const rawVial = body.Vial !== undefined ? body.Vial : body.vial;
+    const rawSampleQty = body.sampleQuantity !== undefined ? body.sampleQuantity : undefined;
+
+    let nameOfTest = rawNameOfTest !== undefined
+        ? String(rawNameOfTest).trim()
+        : (existing.nameOfTest || '');
+
+    let Vial = rawVial !== undefined
+        ? String(rawVial).trim()
+        : (existing.Vial || '');
+
+    let sampleQuantity = rawSampleQty !== undefined
+        ? String(rawSampleQty).trim()
+        : (existing.sampleQuantity || '');
+
+    // If caller only sent sampleDetails[] array, populate top-level summary fields too
+    if (normalizedSampleDetails.length > 0) {
+        if (!nameOfTest && rawNameOfTest === undefined) {
+            nameOfTest = normalizedSampleDetails.map((s) => s.nameOfTest).filter(Boolean).join(', ');
+        }
+        if (!Vial && rawVial === undefined) {
+            Vial = normalizedSampleDetails.map((s) => s.Vial).filter(Boolean).join(', ');
+        }
+        if (!sampleQuantity && rawSampleQty === undefined) {
+            sampleQuantity = normalizedSampleDetails.map((s) => s.sampleQuantity).filter(Boolean).join(', ');
+        }
+    }
+
+    return {
+        nameOfTest,
+        Vial,
+        sampleQuantity,
+        sampleDetails: normalizedSampleDetails
+    };
+};
+
+// ==========================================
 // Helper 3: Compute Ticked Tests Amount + sampleAtHomeCharge + rapidReportCharge
 // ==========================================
 const computeLabTestsSubtotal = (tests = []) => {
@@ -658,6 +715,27 @@ const scheduleClinicLabCollection = async (req, res) => {
         const labDisplayName = clinicLab?.name || 'Clinic Lab';
         const tests = Array.isArray(currentReferral.tests) ? currentReferral.tests : [];
 
+        // Extract nameOfTest, Vial, sampleQuantity (+ optional sampleDetails array)
+        const sampleFields = extractLabSampleFields(body, currentReferral);
+
+        if (tests.length > 0 && (sampleFields.nameOfTest || sampleFields.sampleDetails.length > 0)) {
+            tests.forEach((t) => {
+                const tName = String(t.name || '').trim().toLowerCase();
+                const matchedDetail = sampleFields.sampleDetails.find(
+                    (s) => s.nameOfTest && s.nameOfTest.toLowerCase() === tName
+                );
+                if (matchedDetail) {
+                    t.nameOfTest = matchedDetail.nameOfTest;
+                    t.Vial = matchedDetail.Vial;
+                    t.sampleQuantity = matchedDetail.sampleQuantity;
+                } else if (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tName) {
+                    t.nameOfTest = sampleFields.nameOfTest;
+                    t.Vial = sampleFields.Vial;
+                    t.sampleQuantity = sampleFields.sampleQuantity;
+                }
+            });
+        }
+
         // Resolve optional rapidReportCharge
         let resolvedRapidCharge = Number(currentReferral.rapidReportCharge || 0);
         let resolvedIsRapid = Boolean(currentReferral.isRapidReport || resolvedRapidCharge > 0);
@@ -691,6 +769,10 @@ const scheduleClinicLabCollection = async (req, res) => {
             appointment.clinicLabReferral.phlebotomistId = null;
             appointment.clinicLabReferral.testsAmount = billing.testsAmount;
             appointment.clinicLabReferral.totalLabAmount = billing.totalLabAmount;
+            appointment.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+            appointment.clinicLabReferral.Vial = sampleFields.Vial;
+            appointment.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+            appointment.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
 
             if (body.notes !== undefined) {
                 appointment.clinicLabReferral.notes = String(body.notes).trim();
@@ -710,7 +792,11 @@ const scheduleClinicLabCollection = async (req, res) => {
                     totalLabAmount: billing.totalLabAmount,
                     collectionMode: 'Sample-Collected',
                     collectionType: 'clinicVisit',
-                    status: 'Sample-Collected'
+                    status: 'Sample-Collected',
+                    nameOfTest: appointment.clinicLabReferral.nameOfTest,
+                    Vial: appointment.clinicLabReferral.Vial,
+                    sampleQuantity: appointment.clinicLabReferral.sampleQuantity,
+                    sampleDetails: appointment.clinicLabReferral.sampleDetails
                 },
                 data: {
                     appointmentId: appointment._id,
@@ -823,6 +909,10 @@ const scheduleClinicLabCollection = async (req, res) => {
         appointment.clinicLabReferral.isRapidReport = billing.isRapidReport;
         appointment.clinicLabReferral.testsAmount = billing.testsAmount;
         appointment.clinicLabReferral.totalLabAmount = billing.totalLabAmount;
+        appointment.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+        appointment.clinicLabReferral.Vial = sampleFields.Vial;
+        appointment.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+        appointment.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
 
         if (resolvedCollectionType === 'homeCollection') {
             appointment.clinicLabReferral.collectionAddress = resolvedCollectionAddress;
@@ -905,6 +995,10 @@ const scheduleClinicLabCollection = async (req, res) => {
                 collectionType: appointment.clinicLabReferral.collectionType,
                 scheduledDate: parsedDate.format('YYYY-MM-DD'),
                 scheduledTime: appointment.clinicLabReferral.scheduledTime,
+                nameOfTest: appointment.clinicLabReferral.nameOfTest,
+                Vial: appointment.clinicLabReferral.Vial,
+                sampleQuantity: appointment.clinicLabReferral.sampleQuantity,
+                sampleDetails: appointment.clinicLabReferral.sampleDetails,
                 collectionAddress: resolvedCollectionType === 'homeCollection' ? appointment.clinicLabReferral.collectionAddress : null,
                 status: appointment.clinicLabReferral.status
             },
@@ -921,7 +1015,6 @@ const scheduleClinicLabCollection = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 4. GET CLINIC LAB PHLEBOTOMISTS LIST (For Home Collection Assignment)
 // @route   GET /api/clinic/lab-panel/phlebotomists
@@ -1166,16 +1259,22 @@ const markClinicLabSampleCollected = async (req, res) => {
 
         const nextStatus = markCollected ? 'Sample-Collected' : 'Sent';
 
-        if (currentReferral.status === nextStatus && notes === undefined) {
+        if (currentReferral.status === nextStatus && notes === undefined && req.body?.nameOfTest === undefined && req.body?.Vial === undefined && req.body?.vial === undefined && req.body?.sampleQuantity === undefined && req.body?.sampleDetails === undefined) {
             return res.status(400).json({
                 success: false,
                 message: `Lab status is already '${nextStatus}'.`
             });
         }
 
+        const sampleFields = extractLabSampleFields(req.body || {}, currentReferral);
+
         const now = new Date();
         appointment.clinicLabReferral.labId = labId;
         appointment.clinicLabReferral.status = nextStatus;
+        appointment.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+        appointment.clinicLabReferral.Vial = sampleFields.Vial;
+        appointment.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+        appointment.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
 
         if (nextStatus === 'Sample-Collected') {
             appointment.clinicLabReferral.acceptanceStatus = 'Accepted';
@@ -1216,6 +1315,7 @@ const markClinicLabSampleCollected = async (req, res) => {
             appointment.clinicLabReferral.notes = String(notes).trim();
         }
 
+        appointment.markModified('clinicLabReferral');
         await appointment.save();
 
         const labDisplayName = clinicLab?.name || 'Clinic Lab';
@@ -1266,7 +1366,11 @@ const markClinicLabSampleCollected = async (req, res) => {
                 isRapidReport: billing.isRapidReport,
                 totalLabAmount: billing.totalLabAmount,
                 collectionMode: appointment.clinicLabReferral.collectionMode,
-                collectionType: appointment.clinicLabReferral.collectionType
+                collectionType: appointment.clinicLabReferral.collectionType,
+                nameOfTest: appointment.clinicLabReferral.nameOfTest,
+                Vial: appointment.clinicLabReferral.Vial,
+                sampleQuantity: appointment.clinicLabReferral.sampleQuantity,
+                sampleDetails: appointment.clinicLabReferral.sampleDetails
             },
             message: appointment.clinicLabReferral.status === 'Sample-Collected'
                 ? `Sample marked as 'Sample-Collected' for #${appointment.bookingId}.`
@@ -1336,7 +1440,18 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 
         const body = req.body || {};
         const rawTestsInput = parseJsonField(body.tests, []);
-        const currentReferral = appointment.clinicLabReferral || {};
+
+        if (!appointment.clinicLabReferral) {
+            appointment.clinicLabReferral = {};
+        }
+
+        // Always read a plain JS snapshot so Mongoose nested objects never cause CastError
+        const currentReferral = typeof appointment.clinicLabReferral.toObject === 'function'
+            ? appointment.clinicLabReferral.toObject()
+            : { ...(appointment.clinicLabReferral || {}) };
+
+        // Extract / Preserve nameOfTest, Vial, sampleQuantity
+        const sampleFields = extractLabSampleFields(body, currentReferral);
 
         // Payment Mode Validation ('Online' or 'Offline')
         const rawPaymentMode = body.paymentMode !== undefined ? body.paymentMode : body.paymentMethod;
@@ -1411,6 +1526,19 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                 ? String(item.testNote).trim()
                 : (existingTest?.testNote || '');
 
+            const itemNameOfTest = item.nameOfTest !== undefined
+                ? String(item.nameOfTest).trim()
+                : (existingTest?.nameOfTest || '');
+
+            const rawItemVial = item.Vial !== undefined ? item.Vial : item.vial;
+            const itemVial = rawItemVial !== undefined
+                ? String(rawItemVial).trim()
+                : (existingTest?.Vial || '');
+
+            const itemSampleQuantity = item.sampleQuantity !== undefined
+                ? String(item.sampleQuantity).trim()
+                : (existingTest?.sampleQuantity || '');
+
             if (reqPkgId || (existingTest && existingTest.packageId && !reqTestId)) {
                 const lookupPkgId = reqPkgId || String(existingTest.packageId);
                 const pkg = mongoose.Types.ObjectId.isValid(lookupPkgId)
@@ -1435,6 +1563,9 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                     packageId: pkg ? pkg._id : (existingTest?.packageId || null),
                     itemType: 'LabPackage',
                     name: resolvedName,
+                    nameOfTest: itemNameOfTest,
+                    Vial: itemVial,
+                    sampleQuantity: itemSampleQuantity,
                     price: resolvedPrice,
                     instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions ?? pkg?.precaution ?? '')).trim(),
                     isAvailable: isTickedVal,
@@ -1468,6 +1599,9 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                     packageId: null,
                     itemType: 'LabTest',
                     name: resolvedName,
+                    nameOfTest: itemNameOfTest,
+                    Vial: itemVial,
+                    sampleQuantity: itemSampleQuantity,
                     price: resolvedPrice,
                     instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions ?? testDoc?.precaution ?? masterTest?.pretestPreparation ?? '')).trim(),
                     isAvailable: isTickedVal,
@@ -1495,6 +1629,9 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                     packageId: existingTest?.packageId || null,
                     itemType: cleanItemType,
                     name: resolvedName,
+                    nameOfTest: itemNameOfTest,
+                    Vial: itemVial,
+                    sampleQuantity: itemSampleQuantity,
                     price: resolvedPrice,
                     instructions: String(item.instructions !== undefined ? item.instructions : (existingTest?.instructions || '')).trim(),
                     isAvailable: isTickedVal,
@@ -1591,36 +1728,45 @@ const addOrUpdateClinicLabTests = async (req, res) => {
 
         const resolvedPaidAt = resolvedPaymentStatus === 'Paid' ? (currentReferral.paidAt || now) : null;
 
-        appointment.clinicLabReferral = {
-            labId,
-            tests: finalTests,
-            notes: mergedNotes,
-            testNote: resolvedTopTestNote,
-            priority: cleanPriority,
-            status: cleanStatus,
-            acceptanceStatus: 'Accepted',
-            rejectionReason: '',
-            respondedAt: currentReferral.respondedAt || now,
-            sampleCollectedAt: currentReferral.sampleCollectedAt || null,
-            collectionMode: currentReferral.collectionMode || '',
-            collectionType: resolvedCollectionType,
-            scheduledDate: currentReferral.scheduledDate || null,
-            scheduledTime: currentReferral.scheduledTime || '',
-            sampleAtHomeCharge: billing.sampleAtHomeCharge,
-            rapidReportCharge: billing.rapidReportCharge,
-            isRapidReport: billing.isRapidReport,
-            collectionAddress: currentReferral.collectionAddress || {},
-            phlebotomistId: currentReferral.phlebotomistId || null,
-            homeCollectionTracking: currentReferral.homeCollectionTracking || { status: 'None' },
-            testsAmount: billing.testsAmount,
-            paymentMode: resolvedPaymentMode,
-            paymentNotemessage: resolvedPaymentNotemessage,
-            paymentStatus: resolvedPaymentStatus,
-            totalLabAmount: billing.totalLabAmount,
-            paidAt: resolvedPaidAt,
-            sentAt: currentReferral.sentAt || now,
-            sentBy: currentReferral.sentBy || appointment.doctorId || null
-        };
+        const validPrescriptionId =
+            body.prescriptionId && mongoose.Types.ObjectId.isValid(body.prescriptionId)
+                ? body.prescriptionId
+                : (currentReferral.prescriptionId || appointment.prescriptionId || null);
+
+        // Mutate properties directly so collectionAddress & homeCollectionTracking keep valid Mongoose structures
+        appointment.clinicLabReferral.labId = labId;
+        appointment.clinicLabReferral.tests = finalTests;
+        appointment.clinicLabReferral.nameOfTest = sampleFields.nameOfTest;
+        appointment.clinicLabReferral.Vial = sampleFields.Vial;
+        appointment.clinicLabReferral.sampleQuantity = sampleFields.sampleQuantity;
+        appointment.clinicLabReferral.sampleDetails = sampleFields.sampleDetails;
+        appointment.clinicLabReferral.notes = mergedNotes;
+        appointment.clinicLabReferral.testNote = resolvedTopTestNote;
+        appointment.clinicLabReferral.priority = cleanPriority;
+        appointment.clinicLabReferral.status = cleanStatus;
+        appointment.clinicLabReferral.acceptanceStatus = 'Accepted';
+        appointment.clinicLabReferral.rejectionReason = '';
+        appointment.clinicLabReferral.respondedAt = currentReferral.respondedAt || now;
+        appointment.clinicLabReferral.sampleCollectedAt = currentReferral.sampleCollectedAt || null;
+        appointment.clinicLabReferral.collectionMode = currentReferral.collectionMode || '';
+        appointment.clinicLabReferral.collectionType = resolvedCollectionType;
+        appointment.clinicLabReferral.scheduledDate = currentReferral.scheduledDate || null;
+        appointment.clinicLabReferral.scheduledTime = currentReferral.scheduledTime || '';
+        appointment.clinicLabReferral.sampleAtHomeCharge = billing.sampleAtHomeCharge;
+        appointment.clinicLabReferral.rapidReportCharge = billing.rapidReportCharge;
+        appointment.clinicLabReferral.isRapidReport = billing.isRapidReport;
+        appointment.clinicLabReferral.testsAmount = billing.testsAmount;
+        appointment.clinicLabReferral.paymentMode = resolvedPaymentMode;
+        appointment.clinicLabReferral.paymentNotemessage = resolvedPaymentNotemessage;
+        appointment.clinicLabReferral.paymentStatus = resolvedPaymentStatus;
+        appointment.clinicLabReferral.totalLabAmount = billing.totalLabAmount;
+        appointment.clinicLabReferral.paidAt = resolvedPaidAt;
+        appointment.clinicLabReferral.sentAt = currentReferral.sentAt || now;
+        appointment.clinicLabReferral.sentBy = currentReferral.sentBy || appointment.doctorId || null;
+        if (validPrescriptionId) {
+            appointment.clinicLabReferral.prescriptionId = validPrescriptionId;
+        }
+        appointment.markModified('clinicLabReferral');
 
         if (!appointment.clinicalSummary) appointment.clinicalSummary = {};
         appointment.clinicalSummary.investigation = finalTests.map((t) => t.name).join(', ');
@@ -1690,6 +1836,10 @@ const addOrUpdateClinicLabTests = async (req, res) => {
                 totalLabAmount: billing.totalLabAmount,
                 collectionMode: appointment.clinicLabReferral.collectionMode,
                 collectionType: appointment.clinicLabReferral.collectionType,
+                nameOfTest: appointment.clinicLabReferral.nameOfTest,
+                Vial: appointment.clinicLabReferral.Vial,
+                sampleQuantity: appointment.clinicLabReferral.sampleQuantity,
+                sampleDetails: appointment.clinicLabReferral.sampleDetails,
                 testNote: appointment.clinicLabReferral.testNote,
                 paymentMode: appointment.clinicLabReferral.paymentMode,
                 paymentStatus: appointment.clinicLabReferral.paymentStatus,
@@ -1711,7 +1861,6 @@ const addOrUpdateClinicLabTests = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // ==========================================
 // 8. TICK / UNTICK SINGLE LAB TEST AVAILABILITY + TEST NOTE (NO DELETE)
 // @route   PATCH /api/clinic/lab-panel/doctor-referrals/:appointmentId/tests/:testEntryId/availability
@@ -1936,6 +2085,11 @@ const updateClinicLabStatusAndReports = async (req, res) => {
             if (!status) {
                 appointment.clinicLabReferral.status = 'Report-Ready';
             }
+        }
+
+        if (appointment.clinicLabReferral.status === 'Report-Ready') {
+            appointment.clinicLabReferral.reportIsReady = true;
+            appointment.clinicLabReferral.reportReadyAt = appointment.clinicLabReferral.reportReadyAt || now;
         }
 
         await appointment.save();
