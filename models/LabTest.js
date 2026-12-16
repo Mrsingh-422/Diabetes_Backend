@@ -17,7 +17,17 @@ const labTestSchema = new mongoose.Schema({
     
     // Reporting Time (TAT) - Yeh har lab ki alag hoti hai
     reportTime: { type: String }, // e.g. "12 Hours", "Same Day"
-
+    customParameters: [{
+        name: { type: String, required: true, trim: true },
+        unit: { type: String, default: "" },
+        minRef: { type: String, default: "" },
+        maxRef: { type: String, default: "" },
+        type: { type: String, enum: ['numeric', 'text'], default: 'numeric' },
+        method: { type: String, default: "N/A" },
+        machine: { type: String, default: "Automated Analyzer" },
+        interpretation: { type: String, default: "" },
+        isCustom: { type: Boolean, default: true }
+    }],
     // Pricing Logic
     amount: { type: Number, required: true }, // Lab's MRP
     discountPercent: { type: Number, default: 0 }, // Percent value: 15 (matlab 15%)

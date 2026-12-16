@@ -5,10 +5,15 @@ const masterReportTemplateSchema = new mongoose.Schema({
     testName: { 
         type: String, 
         required: true, 
-        unique: true, 
         trim: true,
-        index: true // 👈 Fast searching aur bulk CSV updates ke liye indexing lagayi hai
+        index: true
     }, // e.g., "Complete Blood Count (CBC)"
+    gender: {
+        type: String,
+        enum: ['Male', 'Female', 'Both'],
+        default: 'Both',
+        index: true
+    },
     parameters: [{
         name: { 
             type: String, 
@@ -19,9 +24,6 @@ const masterReportTemplateSchema = new mongoose.Schema({
             type: String, 
             default: "" 
         }, // e.g., "g/dL"
-        
-        // 🚨 Note: Inhe String rakha hai taaki numeric benchmarks ("70" / "100") 
-        // aur qualitative benchmarks ("Negative" / "Absent") dono securely store ho sakein [1].
         minRef: { 
             type: String, 
             default: "" 
@@ -30,11 +32,10 @@ const masterReportTemplateSchema = new mongoose.Schema({
             type: String, 
             default: "" 
         },
-        
         type: { 
             type: String, 
             enum: ['numeric', 'text'], 
-            default: 'numeric' // 👈 Helper for frontend to open Numeric Keyboard dynamically [1]
+            default: 'numeric'
         },
         method: { 
             type: String, 
@@ -47,8 +48,10 @@ const masterReportTemplateSchema = new mongoose.Schema({
         interpretation: { 
             type: String, 
             default: "" 
-        }, // e.g., "Low HB may indicate anemia."
+        }
     }]
 }, { timestamps: true });
+
+masterReportTemplateSchema.index({ testName: 1, gender: 1 }, { unique: true });
 
 module.exports = mongoose.model('MasterReportTemplate', masterReportTemplateSchema);

@@ -1435,7 +1435,7 @@ const markReportReady = async (req, res) => {
 const uploadReport = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { patientId } = req.body; // Target patient identifier (e.g. 'Self' or family member ID)
+        const { patientId } = req.body;
         const labId = req.user.id;
 
         if (!req.file && (!req.files || req.files.length === 0)) {
@@ -1444,23 +1444,24 @@ const uploadReport = async (req, res) => {
 
         const uploadedFilePath = req.file ? req.file.path.replace(/\\/g, "/") : req.files[0].path.replace(/\\/g, "/");
 
-        const booking = await LabBooking.findOne({ _id: orderId, labId });
+        const booking = await findLabBookingByOrderId(orderId, labId);
         if (!booking) {
             return res.status(404).json({ success: false, message: "Lab booking not found or unauthorized." });
         }
 
-        const targetPatientId = patientId ? String(patientId).trim() : (booking.patients[0]?.patientId || "Self");
+        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
 
-        // 1. Update individual patient subdocument report
-        const patientIndex = booking.patients.findIndex(p => String(p.patientId) === targetPatientId);
-        let targetPatientName = "Patient";
+        const patientIndex = booking.patients.findIndex(
+            p => String(p.patientId) === targetPatientId || String(p._id) === targetPatientId
+        );
+        let targetPatientName = targetPatient?.name || "Patient";
 
         if (patientIndex > -1) {
             booking.patients[patientIndex].medicalReport = uploadedFilePath;
             targetPatientName = booking.patients[patientIndex].name;
         }
 
-        // 2. Push or Update inside patientReports array
         if (!Array.isArray(booking.patientReports)) {
             booking.patientReports = [];
         }
@@ -1477,17 +1478,15 @@ const uploadReport = async (req, res) => {
             });
         }
 
-        // Backward compatibility fallback for single report view
         booking.reportFile = uploadedFilePath;
 
-        // 3. Strict Check: Are all patients' reports uploaded?
         const totalPatientsCount = booking.patients.length;
         const reportsCount = booking.patientReports.length;
 
         if (reportsCount >= totalPatientsCount) {
-            booking.status = 'Completed'; // All reports delivered!
+            booking.status = 'Completed';
         } else {
-            booking.status = 'Report Generated'; // Partial reports uploaded, wait for remaining
+            booking.status = 'Report Generated';
         }
 
         booking.reportIsReady = true;
@@ -1495,7 +1494,6 @@ const uploadReport = async (req, res) => {
 
         await booking.save();
 
-        // 4. Notify Patient App
         if (booking.userId) {
             try {
                 const isAllDone = booking.status === 'Completed';
@@ -1531,12 +1529,89 @@ const uploadReport = async (req, res) => {
 };
 
 
+// Helper 1: Resolve LabBooking by MongoDB _id OR bookingId (ORD-...)
+const findLabBookingByOrderId = async (orderId, labId = null, populateLab = false) => {
+    const cleanId = String(orderId || '').trim();
+    if (!cleanId) return null;
+
+    const query = isStrictObjectId(cleanId)
+        ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanId) }, { bookingId: cleanId }] }
+        : { bookingId: cleanId };
+
+    if (labId && isStrictObjectId(String(labId))) {
+        query.labId = new mongoose.Types.ObjectId(String(labId));
+    }
+
+    let q = LabBooking.findOne(query);
+    if (populateLab) {
+        q = q.populate('labId');
+    }
+    return q;
+};
+
+// Helper 2: Resolve Target Patient & Gender Safely
+const resolveReportPatient = (booking, patientId = null) => {
+    const patients = Array.isArray(booking?.patients) ? booking.patients : [];
+    let targetPatient = null;
+
+    if (patientId && patients.length > 0) {
+        const cleanPid = String(patientId).trim();
+        targetPatient = patients.find((p) =>
+            (p.patientId && String(p.patientId) === cleanPid) ||
+            (p._id && String(p._id) === cleanPid) ||
+            (cleanPid.toLowerCase() === 'self' && String(p.relation || '').toLowerCase() === 'self')
+        ) || null;
+    }
+
+    if (!targetPatient && patients.length > 0) {
+        targetPatient = patients[0];
+    }
+
+    let detectedGender = 'Both';
+    if (targetPatient?.gender) {
+        const g = String(targetPatient.gender).trim().toLowerCase();
+        if (g === 'male' || g === 'm') detectedGender = 'Male';
+        else if (g === 'female' || g === 'f') detectedGender = 'Female';
+    }
+
+    const resolvedPatientKey = targetPatient?.patientId
+        ? String(targetPatient.patientId)
+        : (targetPatient?._id ? String(targetPatient._id) : 'Self');
+
+    return { targetPatient, detectedGender, resolvedPatientKey };
+};
+
+// Helper 3: Evaluate NORMAL / ATTENTION Status & Flag for Numeric Parameters
+const evaluateParameterAbnormalStatus = (value, minRef, maxRef, type = 'numeric') => {
+    if (type === 'text' || value === undefined || value === null || String(value).trim() === '') {
+        return { status: 'N/A', flag: '', isAbnormal: false };
+    }
+
+    const numVal = parseFloat(String(value).trim());
+    const minVal = minRef !== undefined && minRef !== null && String(minRef).trim() !== '' ? parseFloat(String(minRef).trim()) : NaN;
+    const maxVal = maxRef !== undefined && maxRef !== null && String(maxRef).trim() !== '' ? parseFloat(String(maxRef).trim()) : NaN;
+
+    if (Number.isNaN(numVal) || (Number.isNaN(minVal) && Number.isNaN(maxVal))) {
+        return { status: 'N/A', flag: '', isAbnormal: false };
+    }
+
+    if (!Number.isNaN(minVal) && numVal < minVal) {
+        return { status: 'ATTENTION', flag: 'Low', isAbnormal: true };
+    }
+    if (!Number.isNaN(maxVal) && numVal > maxVal) {
+        return { status: 'ATTENTION', flag: 'High', isAbnormal: true };
+    }
+    return { status: 'NORMAL', flag: 'Normal', isAbnormal: false };
+};
+
+
 // 7. GET REPORT TEMPLATES (Strict Test List with Optional Gender Filter)
 // endpoint: GET /provider/labs/report-templates?testNames=CBC,LFT&gender=Female
 const getReportTemplates = async (req, res) => {
     try {
         const { testNames, gender } = req.query;
-        
+        const labId = req.user?.id || req.user?._id;
+
         if (!testNames) {
             return res.status(400).json({ 
                 success: false, 
@@ -1544,29 +1619,76 @@ const getReportTemplates = async (req, res) => {
             });
         }
 
-        const requestedList = testNames.split(',').map(name => name.trim());
+        const requestedList = testNames.split(',').map(name => name.trim()).filter(Boolean);
         const targetGender = gender || 'Both';
-        
+
+        const nameRegexes = requestedList.map(
+            n => new RegExp(`^${n.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i')
+        );
+
         const query = {
-            testName: { $in: requestedList },
+            testName: { $in: [...requestedList, ...nameRegexes] },
             $or: [
                 { gender: targetGender },
-                { gender: 'Both' }
+                { gender: 'Both' },
+                { gender: { $exists: false } },
+                { gender: null }
             ]
         };
 
         const templates = await MasterReportTemplate.find(query).lean();
 
-        // Specific gender takes precedence over 'Both'
-        templates.sort((a, b) => (a.gender === 'Both' ? -1 : 1));
+        const rankGender = (g) => {
+            if (!g) return 0;
+            if (g === 'Both') return 1;
+            return 2;
+        };
+        templates.sort((a, b) => rankGender(a.gender) - rankGender(b.gender));
+
+        // Fetch Lab's custom parameters (if Lab added any extra sub-fields under this test)
+        const labTests = labId ? await LabTest.find({
+            labId,
+            testName: { $in: [...requestedList, ...nameRegexes] }
+        }).select('testName customParameters').lean() : [];
+
+        const customParamMap = {};
+        labTests.forEach(lt => {
+            if (Array.isArray(lt.customParameters) && lt.customParameters.length > 0) {
+                customParamMap[lt.testName.trim().toLowerCase()] = lt.customParameters;
+            }
+        });
 
         const formattedTemplates = {};
         templates.forEach(t => {
+            const baseParams = Array.isArray(t.parameters) ? [...t.parameters] : [];
+            const customParams = customParamMap[t.testName.trim().toLowerCase()] || [];
+            const existingNames = new Set(baseParams.map(p => String(p.name || '').trim().toLowerCase()));
+
+            customParams.forEach(cp => {
+                if (cp?.name && !existingNames.has(cp.name.trim().toLowerCase())) {
+                    baseParams.push({ ...cp, isCustom: true });
+                }
+            });
+
             formattedTemplates[t.testName] = {
-                genderApplied: t.gender,
-                interpretation: t.parameters?.[0]?.interpretation || "",
-                parameters: t.parameters
+                genderApplied: t.gender || 'Both',
+                interpretation: baseParams?.[0]?.interpretation || "",
+                parameters: baseParams
             };
+        });
+
+        // If a test only exists in LabTest with customParameters (no MasterReportTemplate)
+        labTests.forEach(lt => {
+            const alreadyMatched = Object.keys(formattedTemplates).some(
+                k => k.trim().toLowerCase() === lt.testName.trim().toLowerCase()
+            );
+            if (!alreadyMatched && Array.isArray(lt.customParameters) && lt.customParameters.length > 0) {
+                formattedTemplates[lt.testName] = {
+                    genderApplied: 'Both',
+                    interpretation: lt.customParameters?.[0]?.interpretation || "",
+                    parameters: lt.customParameters.map(cp => ({ ...cp, isCustom: true }))
+                };
+            }
         });
 
         res.json({ 
@@ -1588,25 +1710,27 @@ const getReportTemplatesDropdown = async (req, res) => {
         const { search } = req.query;
 
         let query = {};
-        if (search) {
-            query.testName = { $regex: search, $options: 'i' };
+        if (search && String(search).trim() !== '') {
+            query.testName = { $regex: String(search).trim(), $options: 'i' };
         }
 
-        // 🚨 Select both testName & gender for accurate LIMS manual selection
         const templates = await MasterReportTemplate.find(query)
             .select('testName gender')
             .sort({ testName: 1, gender: 1 })
             .limit(50)
             .lean();
 
-        const formattedDropdown = templates.map(t => ({
-            _id: t._id,
-            testName: t.testName,
-            gender: t.gender || 'Both',
-            displayName: t.gender && t.gender !== 'Both' 
-                ? `${t.testName} (${t.gender})` 
-                : t.testName
-        }));
+        const formattedDropdown = templates.map(t => {
+            const resolvedGender = t.gender || 'Both';
+            return {
+                _id: t._id,
+                testName: t.testName,
+                gender: resolvedGender,
+                displayName: resolvedGender !== 'Both'
+                    ? `${t.testName} (${resolvedGender})`
+                    : t.testName
+            };
+        });
 
         res.json({ 
             success: true, 
@@ -1625,62 +1749,112 @@ const getReportData = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.query;
-        // Fetch Booking with populated Lab profile
-        const booking = await LabBooking.findById(orderId).populate('labId').lean();
-        if (!booking) {
+        const labId = req.user?.id || req.user?._id;
+
+        const bookingDoc = await findLabBookingByOrderId(orderId, labId, true);
+        if (!bookingDoc) {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // 1. Target Patient Resolver
-        let targetPatient = null;
-        if (patientId && booking.patients && booking.patients.length > 0) {
-            targetPatient = booking.patients.find(p => 
-                String(p.patientId) === String(patientId) || 
-                String(p._id) === String(patientId) ||
-                (String(patientId).toLowerCase() === 'self' && p.relation === 'Self')
-            );
-        }
-        if (!targetPatient && booking.patients && booking.patients.length > 0) {
-            targetPatient = booking.patients[0];
-        }
+        const booking = bookingDoc.toObject();
+        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
 
-        // 2. Fetch specific draft values partitioned by patientId
+        // 1. Fetch specific draft values partitioned by patientId (with safe fallbacks)
         let testResults = null;
-        if (booking.testResults) {
-            if (patientId && booking.testResults[patientId]) {
+        if (booking.testResults && typeof booking.testResults === 'object') {
+            if (patientId && booking.testResults[patientId] !== undefined) {
                 testResults = booking.testResults[patientId];
+            } else if (booking.testResults[resolvedPatientKey] !== undefined) {
+                testResults = booking.testResults[resolvedPatientKey];
+            } else if (booking.testResults['default'] !== undefined) {
+                testResults = booking.testResults['default'];
             } else {
                 const keys = Object.keys(booking.testResults);
-                testResults = keys.length > 0 ? booking.testResults[keys[0]] : booking.testResults;
+                testResults = keys.length > 0 ? booking.testResults[keys[0]] : null;
             }
         }
 
-        // 3. Extract actual values and attach mainCategory to testResults
-        if (testResults) {
-            const draftList = Array.isArray(testResults) ? testResults : (testResults.values || []);
-            const testNamesInReport = draftList.map(t => t.testName);
+        // 2. Normalize draftList and compute Department + NORMAL/ATTENTION + Health Score
+        let draftList = [];
+        if (Array.isArray(testResults)) {
+            draftList = testResults;
+        } else if (testResults && Array.isArray(testResults.values)) {
+            draftList = testResults.values;
+        } else if (testResults && typeof testResults === 'object') {
+            // If stored as { "CBC": [...params] } or { "CBC": { parameters: [...] } }
+            draftList = Object.entries(testResults).map(([tName, val]) => ({
+                testName: tName,
+                parameters: Array.isArray(val) ? val : (Array.isArray(val?.parameters) ? val.parameters : [])
+            }));
+        }
 
-            const masterTests = await MasterLabTest.find({
+        let evaluatedCount = 0;
+        let normalCount = 0;
+        const keyParametersSummary = [];
+
+        if (draftList.length > 0) {
+            const testNamesInReport = draftList.map(t => t.testName).filter(Boolean);
+
+            const masterTests = testNamesInReport.length > 0 ? await MasterLabTest.find({
                 testName: { $in: testNamesInReport }
-            }).select('testName mainCategory category').lean();
+            }).select('testName mainCategory category sampleType').lean() : [];
 
             const catMap = {};
             masterTests.forEach(mt => {
                 catMap[mt.testName] = {
                     mainCategory: mt.mainCategory || 'Pathology',
-                    category: mt.category || 'General'
+                    category: mt.category || 'General',
+                    sampleType: mt.sampleType || 'Blood'
                 };
             });
 
-            // Inject mainCategory into each group for PDF Rendering
             draftList.forEach(group => {
-                group.mainCategory = catMap[group.testName]?.mainCategory || 'Pathology';
-                group.department = `Department of ${group.mainCategory}`;
-                group.category = catMap[group.testName]?.category || 'General';
+                const tName = group.testName || "Diagnostic Test";
+                group.mainCategory = group.mainCategory || catMap[tName]?.mainCategory || 'Pathology';
+                group.department = group.department || `Department of ${group.mainCategory}`;
+                group.category = group.category || catMap[tName]?.category || 'General';
+                group.sampleType = group.sampleType || catMap[tName]?.sampleType || 'Blood';
+
+                if (Array.isArray(group.parameters)) {
+                    group.parameters = group.parameters.map(param => {
+                        const evalResult = evaluateParameterAbnormalStatus(
+                            param.value,
+                            param.minRef,
+                            param.maxRef,
+                            param.type || 'numeric'
+                        );
+
+                        if (evalResult.status !== 'N/A') {
+                            evaluatedCount += 1;
+                            if (!evalResult.isAbnormal) normalCount += 1;
+                        }
+
+                        keyParametersSummary.push({
+                            testName: tName,
+                            parameterName: param.name,
+                            value: param.value ?? "",
+                            unit: param.unit || "",
+                            minRef: param.minRef || "",
+                            maxRef: param.maxRef || "",
+                            status: evalResult.status, // 'NORMAL' | 'ATTENTION' | 'N/A'
+                            flag: evalResult.flag,     // 'Normal' | 'Low' | 'High' | ''
+                            isAbnormal: evalResult.isAbnormal
+                        });
+
+                        return {
+                            ...param,
+                            status: evalResult.status,
+                            flag: evalResult.flag,
+                            isAbnormal: evalResult.isAbnormal
+                        };
+                    });
+                }
             });
         }
 
-        // 4. Conditional Address String Builder
+        const healthScore = evaluatedCount > 0 ? Math.round((normalCount / evaluatedCount) * 100) : null;
+
+        // 3. Conditional Address String Builder
         let reportCollectionAddress = null;
         if (booking.collectionType === 'Home Collection') {
             const addr = booking.address;
@@ -1703,17 +1877,34 @@ const getReportData = async (req, res) => {
             reportCollectionAddress = "Walk-In (Visit Lab)";
         }
 
+        const resolvedSampleType = draftList[0]?.sampleType || (booking.Vial ? `Blood (${booking.Vial})` : 'Blood');
+
         res.json({
             success: true,
             data: {
                 bookingId: booking.bookingId,
                 appointmentId: booking._id,
                 appointmentDate: booking.appointmentDate,
-                barcode: booking.barcode || "E4708538",
+                barcode: booking.barcode || booking.bookingId,
                 collectionType: booking.collectionType,
                 collectionAddress: reportCollectionAddress,
+                referredBy: booking.bookingType === 'Prescription-Based' ? 'Doctor Prescription' : 'Self',
+                sampleType: resolvedSampleType,
+                nameOfTest: booking.nameOfTest || "",
+                Vial: booking.Vial || "",
+                sampleQuantity: booking.sampleQuantity || "",
+                sampleDetails: booking.sampleDetails || [],
+                sampleCollectedOn: booking.collectedAt || null,
+                sampleReceivedOn: booking.sampleDeliveredToLabAt || booking.depositedAt || null,
+                reportGeneratedOn: booking.reportReadyAt || new Date(),
+                reportIsReady: Boolean(booking.reportIsReady || booking.status === 'Report Generated' || booking.status === 'Completed'),
                 labName: booking.labId?.name || "HealthKangaroo Labs",
                 labAddress: `${booking.labId?.city || ''}, ${booking.labId?.state || ''}`,
+                labProfileImage: booking.labId?.profileImage || null,
+                nablNumber: booking.labId?.documents?.nablNumber || "",
+                signatureImage: booking.labId?.signatureImage || null,
+                healthScore,
+                keyParametersSummary,
                 currentPatient: targetPatient ? {
                     patientId: targetPatient.patientId || targetPatient._id || "Self",
                     name: targetPatient.name,
@@ -1722,10 +1913,11 @@ const getReportData = async (req, res) => {
                     relation: targetPatient.relation || "Self"
                 } : null,
                 patients: booking.patients, 
-                testResults: testResults 
+                testResults: draftList.length > 0 ? draftList : testResults
             }
         });
     } catch (error) {
+        console.error("getReportData Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -1746,15 +1938,18 @@ const uploadClientGeneratedPDF = async (req, res) => {
 
         const cleanPdfPath = req.file.path.replace(/\\/g, "/");
 
-        const booking = await LabBooking.findOne({ _id: orderId, labId });
+        const booking = await findLabBookingByOrderId(orderId, labId);
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
         }
 
-        const targetPatientId = patientId ? String(patientId).trim() : (booking.patients[0]?.patientId || "Self");
+        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
 
-        const patientIndex = booking.patients.findIndex(p => String(p.patientId) === targetPatientId);
-        let targetPatientName = "Patient";
+        const patientIndex = booking.patients.findIndex(
+            p => String(p.patientId) === targetPatientId || String(p._id) === targetPatientId
+        );
+        let targetPatientName = targetPatient?.name || "Patient";
 
         if (patientIndex > -1) {
             booking.patients[patientIndex].medicalReport = cleanPdfPath;
@@ -1822,88 +2017,95 @@ const uploadClientGeneratedPDF = async (req, res) => {
 };
 
 
+
 // 10. AUTO-RESOLVE TEMPLATES FOR SPECIFIC BOOKING (With Gender & Category/Department Binding)
 // endpoint: GET /provider/labs/report-templates/booking/:orderId?patientId=...
 const getReportTemplatesForBooking = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { patientId } = req.query; // Partitioned by active patient
-        const booking = await LabBooking.findById(orderId)
+        const { patientId } = req.query;
+        const labId = req.user?.id || req.user?._id;
+
+        const cleanId = String(orderId || '').trim();
+        const idQuery = isStrictObjectId(cleanId)
+            ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanId) }, { bookingId: cleanId }] }
+            : { bookingId: cleanId };
+
+        const booking = await LabBooking.findOne(idQuery)
             .populate({
                 path: 'items.packages.packageId',
                 populate: {
                     path: 'tests',
                     model: 'MasterLabTest',
-                    select: 'testName mainCategory category'
+                    select: 'testName mainCategory category sampleType parameters'
                 }
+            })
+            .populate({
+                path: 'items.tests.testId',
+                select: 'testName masterTestId mainCategory sampleType customParameters'
             });
 
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        // 1. Detect patient's gender from booking.patients array
-        let detectedGender = 'Both';
-        if (booking.patients && booking.patients.length > 0) {
-            let patient = null;
-            if (patientId) {
-                patient = booking.patients.find(p => 
-                    String(p.patientId) === String(patientId) || 
-                    String(p._id) === String(patientId) ||
-                    (String(patientId).toLowerCase() === 'self' && p.relation === 'Self')
-                );
-            }
-            if (!patient) {
-                patient = booking.patients[0];
-            }
+        const { detectedGender } = resolveReportPatient(booking, patientId);
 
-            if (patient && patient.gender) {
-                const g = String(patient.gender).trim().toLowerCase();
-                if (g === 'male' || g === 'm') detectedGender = 'Male';
-                else if (g === 'female' || g === 'f') detectedGender = 'Female';
-            }
-        }
+        // Extract standalone tests, package-included tests, and nameOfTest/sampleDetails fallback
+        const testNames = (booking.items?.tests || [])
+            .map(t => t.name || t.nameOfTest || t.testId?.testName)
+            .filter(Boolean);
 
-        // 2. Extract standalone tests and package-included tests
-        const testNames = (booking.items?.tests || []).map(t => t.name);
         const packageTestNames = [];
         if (booking.items?.packages) {
             booking.items.packages.forEach(p => {
-                if (p.packageId && p.packageId.tests) {
+                if (p.packageId && Array.isArray(p.packageId.tests)) {
                     p.packageId.tests.forEach(nt => {
-                        packageTestNames.push(nt.testName);
+                        if (nt?.testName) packageTestNames.push(nt.testName);
                     });
                 }
             });
         }
 
-        const allBookedNames = [...testNames, ...packageTestNames];
+        const allBookedNames = Array.from(new Set([...testNames, ...packageTestNames]));
 
-        // Fuzzy regex matching fallback
+        if (allBookedNames.length === 0) {
+            return res.json({
+                success: true,
+                count: 0,
+                detectedPatientGender: detectedGender,
+                data: {}
+            });
+        }
+
+        // Safe fuzzy regexes (supports short names like T3, T4, CBC, HbA1c, etc.)
         const regexQueries = allBookedNames.map(name => {
             const cleanName = name.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim();
-            const words = cleanName.split(/\s+/).filter(w => w.length > 2);
+            const words = cleanName.split(/\s+/).filter(w => w.length >= 2);
+            if (words.length === 0) return new RegExp(cleanName, 'i');
             return new RegExp(words.join('.*'), 'i');
         });
 
-        // 3. Fetch MasterLabTest details to get mainCategory & subcategory mapping
+        // Fetch MasterLabTest details for category/department & fallback parameters
         const masterTests = await MasterLabTest.find({
             $or: [
                 { testName: { $in: allBookedNames } },
                 { testName: { $in: regexQueries } }
             ]
-        }).select('testName mainCategory category sampleType').lean();
+        }).select('testName mainCategory category sampleType parameters pretestPreparation').lean();
 
         const masterCategoryMap = {};
         masterTests.forEach(mt => {
             masterCategoryMap[mt.testName] = {
                 mainCategory: mt.mainCategory || 'Pathology',
                 category: mt.category || 'General',
-                sampleType: mt.sampleType || 'Blood'
+                sampleType: mt.sampleType || 'Blood',
+                parameters: Array.isArray(mt.parameters) ? mt.parameters : [],
+                pretestPreparation: mt.pretestPreparation || ""
             };
         });
 
-        // 4. Query Master Report Templates matching test names & preferred gender
+        // Fix: Match gender OR 'Both' OR documents where gender field does not exist / is null
         const templates = await MasterReportTemplate.find({
             $and: [
                 {
@@ -1915,14 +2117,36 @@ const getReportTemplatesForBooking = async (req, res) => {
                 {
                     $or: [
                         { gender: detectedGender },
-                        { gender: 'Both' }
+                        { gender: 'Both' },
+                        { gender: { $exists: false } },
+                        { gender: null }
                     ]
                 }
             ]
         }).lean();
 
-        // Specific gender takes precedence over 'Both'
-        templates.sort((a, b) => (a.gender === 'Both' ? -1 : 1));
+        const rankGender = (g) => {
+            if (!g) return 0;
+            if (g === 'Both') return 1;
+            return 2;
+        };
+        templates.sort((a, b) => rankGender(a.gender) - rankGender(b.gender));
+
+        // Fetch Lab's saved custom parameters for these tests
+        const customLabTests = await LabTest.find({
+            labId: booking.labId || labId,
+            $or: [
+                { testName: { $in: allBookedNames } },
+                { testName: { $in: regexQueries } }
+            ]
+        }).select('testName mainCategory sampleType customParameters').lean();
+
+        const customParamMap = {};
+        customLabTests.forEach(lt => {
+            if (lt.testName && Array.isArray(lt.customParameters) && lt.customParameters.length > 0) {
+                customParamMap[lt.testName.trim().toLowerCase()] = lt.customParameters;
+            }
+        });
 
         const formattedTemplates = {};
 
@@ -1933,14 +2157,68 @@ const getReportTemplatesForBooking = async (req, res) => {
                 sampleType: 'Blood'
             };
 
+            const baseParams = Array.isArray(t.parameters) ? [...t.parameters] : [];
+            const customParams = customParamMap[t.testName.trim().toLowerCase()] || [];
+            const existingNames = new Set(baseParams.map(p => String(p.name || '').trim().toLowerCase()));
+
+            customParams.forEach(cp => {
+                if (cp?.name && !existingNames.has(cp.name.trim().toLowerCase())) {
+                    baseParams.push({ ...cp, isCustom: true });
+                }
+            });
+
             formattedTemplates[t.testName] = {
-                mainCategory: meta.mainCategory, // 👈 'Biochemistry', 'Pathology', 'Radiology', etc.
-                category: meta.category,         // 👈 Subcategory e.g., 'Electrolytes', 'Lipids'
-                sampleType: meta.sampleType,     // 👈 Sample type e.g., 'Blood', 'Urine'
-                genderApplied: t.gender,
-                interpretation: t.parameters?.[0]?.interpretation || "",
-                parameters: t.parameters
+                mainCategory: meta.mainCategory,
+                category: meta.category,
+                sampleType: meta.sampleType,
+                genderApplied: t.gender || 'Both',
+                interpretation: baseParams?.[0]?.interpretation || "",
+                parameters: baseParams
             };
+        });
+
+        // Fallback: If a booked test has customParameters or MasterLabTest.parameters[] even without a MasterReportTemplate
+        allBookedNames.forEach(bookedName => {
+            const lowerBooked = bookedName.trim().toLowerCase();
+            const alreadyPresent = Object.keys(formattedTemplates).some(
+                k => k.trim().toLowerCase() === lowerBooked ||
+                     k.trim().toLowerCase().includes(lowerBooked) ||
+                     lowerBooked.includes(k.trim().toLowerCase())
+            );
+
+            if (!alreadyPresent) {
+                const customParams = customParamMap[lowerBooked] || [];
+                const masterMatch = masterTests.find(mt => mt.testName.trim().toLowerCase() === lowerBooked);
+
+                if (customParams.length > 0 || (masterMatch && masterMatch.parameters?.length > 0)) {
+                    const fallbackParams = (masterMatch?.parameters || []).map(pName => ({
+                        name: pName,
+                        unit: "",
+                        minRef: "",
+                        maxRef: "",
+                        type: "numeric",
+                        method: "N/A",
+                        machine: "Automated Analyzer",
+                        interpretation: ""
+                    }));
+
+                    const existingNames = new Set(fallbackParams.map(p => p.name.trim().toLowerCase()));
+                    customParams.forEach(cp => {
+                        if (cp?.name && !existingNames.has(cp.name.trim().toLowerCase())) {
+                            fallbackParams.push({ ...cp, isCustom: true });
+                        }
+                    });
+
+                    formattedTemplates[bookedName] = {
+                        mainCategory: masterMatch?.mainCategory || 'Pathology',
+                        category: masterMatch?.category || 'General',
+                        sampleType: masterMatch?.sampleType || 'Blood',
+                        genderApplied: detectedGender,
+                        interpretation: fallbackParams?.[0]?.interpretation || "",
+                        parameters: fallbackParams
+                    };
+                }
+            }
         });
 
         res.json({ 
@@ -1961,51 +2239,96 @@ const getReportTemplatesForBooking = async (req, res) => {
 const saveDraftResults = async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { testValues, patientId } = req.body;
+        const { testValues, patientId, saveCustomToLabTest = false } = req.body;
         const labId = req.user.id;
 
-        const isObjectId = mongoose.Types.ObjectId.isValid(orderId);
-        const query = {
-            labId,
-            ...(isObjectId ? { _id: orderId } : { bookingId: orderId })
-        };
+        if (testValues === undefined || testValues === null) {
+            return res.status(400).json({ success: false, message: "testValues payload is required." });
+        }
 
-        const booking = await LabBooking.findOne(query);
+        const booking = await findLabBookingByOrderId(orderId, labId);
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking record not found or unauthorized." });
         }
 
-        // 🚨 BUG FIX: Allow drafting as soon as sample is delivered to lab or in testing
+        // Allow walk-in ('Sample Collected') + home-collection ('Sample Delivered to Lab' / 'Sample Deposited')
         const allowedDraftStatuses = [
+            'Sample Collected',
             'Sample Delivered to Lab',
             'Sample Deposited',
             'Testing',
-            'Report Generated'
+            'Report Generated',
+            'Completed'
         ];
 
-        // If sample has reached lab, auto-transition to 'Testing' on first draft input
-        if (booking.status === 'Sample Delivered to Lab' || booking.status === 'Sample Deposited') {
+        if (['Sample Collected', 'Sample Delivered to Lab', 'Sample Deposited'].includes(booking.status)) {
             booking.status = 'Testing';
         } else if (!allowedDraftStatuses.includes(booking.status)) {
             return res.status(400).json({ 
                 success: false, 
-                message: `Cannot enter test results. Sample must be delivered to lab first (Current Status: '${booking.status}').` 
+                message: `Cannot enter test results. Sample must be collected or delivered to lab first (Current Status: '${booking.status}').` 
             });
         }
 
-        if (!booking.testResults) {
+        if (!booking.testResults || typeof booking.testResults !== 'object') {
             booking.testResults = {};
         }
 
-        const targetPatientKey = patientId || "default";
+        const { resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const targetPatientKey = (patientId && String(patientId).trim() !== '')
+            ? String(patientId).trim()
+            : resolvedPatientKey;
+
         booking.testResults[targetPatientKey] = testValues;
         booking.markModified('testResults');
         await booking.save();
+
+        // Optional: Persist custom sub-parameters added by Lab to LabTest.customParameters for future bookings
+        if (saveCustomToLabTest === true || saveCustomToLabTest === 'true') {
+            const draftList = Array.isArray(testValues)
+                ? testValues
+                : (Array.isArray(testValues?.values) ? testValues.values : []);
+
+            for (const group of draftList) {
+                if (!group || !group.testName || !Array.isArray(group.parameters)) continue;
+                const customRows = group.parameters.filter(p => p && p.isCustom && p.name);
+                if (customRows.length === 0) continue;
+
+                const labTestDoc = await LabTest.findOne({
+                    labId,
+                    testName: new RegExp(`^${String(group.testName).replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim()}$`, 'i')
+                });
+
+                if (labTestDoc) {
+                    if (!Array.isArray(labTestDoc.customParameters)) labTestDoc.customParameters = [];
+                    customRows.forEach(cp => {
+                        const exists = labTestDoc.customParameters.some(
+                            existing => existing.name.trim().toLowerCase() === String(cp.name).trim().toLowerCase()
+                        );
+                        if (!exists) {
+                            labTestDoc.customParameters.push({
+                                name: String(cp.name).trim(),
+                                unit: String(cp.unit || "").trim(),
+                                minRef: String(cp.minRef || "").trim(),
+                                maxRef: String(cp.maxRef || "").trim(),
+                                type: cp.type === 'text' ? 'text' : 'numeric',
+                                method: String(cp.method || "N/A").trim(),
+                                machine: String(cp.machine || "Automated Analyzer").trim(),
+                                interpretation: String(cp.interpretation || "").trim(),
+                                isCustom: true
+                            });
+                        }
+                    });
+                    await labTestDoc.save();
+                }
+            }
+        }
 
         res.status(200).json({
             success: true,
             message: "Test results draft saved successfully in LIMS. Status updated to Testing.",
             status: booking.status,
+            patientId: targetPatientKey,
             data: booking.testResults[targetPatientKey]
         });
     } catch (error) {
@@ -2020,19 +2343,30 @@ const getDraftResults = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.query;
+        const labId = req.user?.id || req.user?._id;
 
-        if (!patientId) {
-            return res.status(400).json({ success: false, message: "Query parameter 'patientId' is required." });
-        }
-
-        const booking = await LabBooking.findById(orderId).lean();
+        const booking = await findLabBookingByOrderId(orderId, labId);
         if (!booking) {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        const rawDraft = booking.testResults ? booking.testResults[patientId] : null;
+        const { resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const testResultsMap = booking.testResults || {};
 
-        // Backward compatibility: If draft is an array (old schema) or object (new schema)
+        let rawDraft = null;
+        if (patientId && testResultsMap[patientId] !== undefined) {
+            rawDraft = testResultsMap[patientId];
+        } else if (testResultsMap[resolvedPatientKey] !== undefined) {
+            rawDraft = testResultsMap[resolvedPatientKey];
+        } else if (testResultsMap['Self'] !== undefined) {
+            rawDraft = testResultsMap['Self'];
+        } else if (testResultsMap['default'] !== undefined) {
+            rawDraft = testResultsMap['default'];
+        } else {
+            const keys = Object.keys(testResultsMap);
+            rawDraft = keys.length > 0 ? testResultsMap[keys[0]] : null;
+        }
+
         let draftValues = null;
         let genderApplied = 'Both';
 
@@ -2042,11 +2376,14 @@ const getDraftResults = async (req, res) => {
             } else if (rawDraft.values) {
                 draftValues = rawDraft.values;
                 genderApplied = rawDraft.genderApplied || 'Both';
+            } else if (typeof rawDraft === 'object') {
+                draftValues = rawDraft;
             }
         }
 
         res.json({ 
             success: true, 
+            patientId: patientId || resolvedPatientKey,
             genderApplied,
             data: draftValues || null 
         });
@@ -3110,7 +3447,88 @@ const getPhlebotomistActiveDetail = async (req, res) => {
 };
 
 
+// @desc    Add Custom Parameter Field(s) under a Lab's Test
+// @route   POST /provider/labs/report-templates/custom-parameter
+// @access  Private (Lab)
+const addCustomParameterToLabTest = async (req, res) => {
+    try {
+        const labId = req.user.id;
+        const { labTestId, testName, parameters, name, unit, minRef, maxRef, type, method, machine, interpretation } = req.body || {};
 
+        let labTest = null;
+        if (labTestId && isStrictObjectId(String(labTestId))) {
+            labTest = await LabTest.findOne({ _id: labTestId, labId });
+        } else if (testName && String(testName).trim() !== '') {
+            labTest = await LabTest.findOne({
+                labId,
+                testName: new RegExp(`^${String(testName).replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim()}$`, 'i')
+            });
+        }
+
+        if (!labTest) {
+            return res.status(404).json({
+                success: false,
+                message: "LabTest not found in your lab catalog. Please provide a valid labTestId or testName."
+            });
+        }
+
+        const incomingParams = Array.isArray(parameters) && parameters.length > 0
+            ? parameters
+            : (name ? [{ name, unit, minRef, maxRef, type, method, machine, interpretation }] : []);
+
+        if (incomingParams.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Provide parameter 'name' or 'parameters[]' array."
+            });
+        }
+
+        if (!Array.isArray(labTest.customParameters)) {
+            labTest.customParameters = [];
+        }
+
+        incomingParams.forEach(p => {
+            if (!p || !p.name || String(p.name).trim() === '') return;
+            const cleanName = String(p.name).trim();
+            const existingIdx = labTest.customParameters.findIndex(
+                cp => cp.name.trim().toLowerCase() === cleanName.toLowerCase()
+            );
+
+            const formattedParam = {
+                name: cleanName,
+                unit: String(p.unit || "").trim(),
+                minRef: String(p.minRef || "").trim(),
+                maxRef: String(p.maxRef || "").trim(),
+                type: p.type === 'text' ? 'text' : 'numeric',
+                method: String(p.method || "N/A").trim(),
+                machine: String(p.machine || "Automated Analyzer").trim(),
+                interpretation: String(p.interpretation || "").trim(),
+                isCustom: true
+            };
+
+            if (existingIdx > -1) {
+                labTest.customParameters[existingIdx] = formattedParam;
+            } else {
+                labTest.customParameters.push(formattedParam);
+            }
+        });
+
+        await labTest.save();
+
+        return res.status(200).json({
+            success: true,
+            message: `Custom parameters saved for '${labTest.testName}'.`,
+            data: {
+                labTestId: labTest._id,
+                testName: labTest.testName,
+                customParameters: labTest.customParameters
+            }
+        });
+    } catch (error) {
+        console.error("addCustomParameterToLabTest Error:", error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 
 module.exports = { 
     getLabStats, 
@@ -3145,7 +3563,8 @@ module.exports = {
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
     labWalkInNoShow,
-    markReportReady
+    markReportReady,
+    addCustomParameterToLabTest
     
     
  

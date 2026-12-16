@@ -33,7 +33,8 @@ const {
     getBookingTrackingDetails,
     getPhlebotomistActiveDetail,
     labWalkInNoShow,
-    markReportReady
+    markReportReady,
+    addCustomParameterToLabTest
 } = require('../../../controllers/provider/Lab/LabsOrder');
 
 // Base URL: /provider/labs
@@ -55,6 +56,7 @@ router.patch('/assign-staff/:orderId', protect(['lab', 'clinic-lab']), assignSta
 router.patch('/schedule-collection/:orderId', protect(['lab', 'clinic-lab', 'driver']), scheduleLabCollection);
 // Mark sample collected (Only Standalone Lab & Lab Driver)
 router.patch('/sample-collected/:orderId', protect(['lab', 'driver']), collectLabSample);
+router.post('/report-templates/custom-parameter', protect('provider'), addCustomParameterToLabTest);
 
 // Update testing status
 router.patch('/update-progress/:orderId', protect('provider'), updateProgressStatus);
