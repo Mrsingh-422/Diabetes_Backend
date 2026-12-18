@@ -56,10 +56,10 @@ router.patch('/assign-staff/:orderId', protect(['lab', 'clinic-lab']), assignSta
 router.patch('/schedule-collection/:orderId', protect(['lab', 'clinic-lab', 'driver']), scheduleLabCollection);
 // Mark sample collected (Only Standalone Lab & Lab Driver)
 router.patch('/sample-collected/:orderId', protect(['lab', 'driver']), collectLabSample);
-router.post('/report-templates/custom-parameter', protect('provider'), addCustomParameterToLabTest);
+router.post('/report-templates/custom-parameter', protect(['lab', 'clinic-lab']), addCustomParameterToLabTest);
 
 // Update testing status
-router.patch('/update-progress/:orderId', protect(['provider', 'clinic-lab']), updateProgressStatus);
+router.patch('/update-progress/:orderId', protect(['lab', 'clinic-lab']), updateProgressStatus);
 // Mark report ready (Unified for Standalone Lab & Clinic-Lab)
 router.patch('/report-ready/:orderId', protect(['lab', 'clinic-lab']), markReportReady);
  

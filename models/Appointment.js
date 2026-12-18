@@ -304,7 +304,13 @@ const appointmentSchema = new mongoose.Schema({
     sampleCollectedAt: { type: Date, default: null },
     reportIsReady: { type: Boolean, default: false },
     reportReadyAt: { type: Date, default: null },
-
+    testResults: { type: mongoose.Schema.Types.Mixed, default: {} },
+        reportFile: { type: String, default: null },
+        patientReports: [{
+            patientId: { type: String, required: true },
+            patientName: { type: String },
+            reportFile: { type: String, required: true }
+        }],
     // 👇 Sample Collection Mode & Scheduling ('Sample-Collected' vs 'Scheduled-Later' -> 'clinicVisit' / 'homeCollection')
     collectionMode: {
         type: String,

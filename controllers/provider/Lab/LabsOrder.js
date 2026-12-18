@@ -1127,7 +1127,7 @@ const assignStaff = async (req, res) => {
 
 // @desc    Lab Provider updates test progress status ('Sample Delivered to Lab', 'Testing', 'Report Generated')
 // @route   PATCH /provider/labs/update-progress/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab / Clinic-Lab)
 const updateProgressStatus = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -1224,7 +1224,7 @@ const updateProgressStatus = async (req, res) => {
 
 // @desc    Mark Report Ready (Unified API for Standalone Lab & Clinic-Lab)
 // @route   PATCH /provider/labs/report-ready/:orderId
-// @access  Private (Lab / clinic-lab)
+// @access  Private (Lab )
 const markReportReady = async (req, res) => {
     try {
         if (!['Lab', 'clinic-lab'].includes(req.user.role)) {
@@ -1431,12 +1431,11 @@ const markReportReady = async (req, res) => {
 
 // @desc    Upload Diagnostic Report PDF for Specific Patient (Multi-Patient Safe)
 // @route   POST /provider/labs/upload-report/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab / clinic-lab)
 const uploadReport = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.body;
-        const labId = req.user.id;
 
         if (!req.file && (!req.files || req.files.length === 0)) {
             return res.status(400).json({ success: false, message: "Please upload a valid report PDF/image file." });
@@ -1444,18 +1443,83 @@ const uploadReport = async (req, res) => {
 
         const uploadedFilePath = req.file ? req.file.path.replace(/\\/g, "/") : req.files[0].path.replace(/\\/g, "/");
 
-        const booking = await findLabBookingByOrderId(orderId, labId);
-        if (!booking) {
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
             return res.status(404).json({ success: false, message: "Lab booking not found or unauthorized." });
         }
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'.`
+            });
+        }
 
-        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const now = new Date();
+
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            const { normalizedPatient, resolvedPatientKey } = resolveReportPatient(appt, patientId);
+            const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
+            const targetPatientName = normalizedPatient?.name || "Patient";
+
+            if (!Array.isArray(appt.clinicLabReferral.patientReports)) {
+                appt.clinicLabReferral.patientReports = [];
+            }
+
+            const idx = appt.clinicLabReferral.patientReports.findIndex(pr => String(pr.patientId) === targetPatientId);
+            if (idx > -1) {
+                appt.clinicLabReferral.patientReports[idx].reportFile = uploadedFilePath;
+                appt.clinicLabReferral.patientReports[idx].patientName = targetPatientName;
+            } else {
+                appt.clinicLabReferral.patientReports.push({
+                    patientId: targetPatientId,
+                    patientName: targetPatientName,
+                    reportFile: uploadedFilePath
+                });
+            }
+
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || new mongoose.Types.ObjectId(req.user.id);
+            appt.clinicLabReferral.reportFile = uploadedFilePath;
+            appt.clinicLabReferral.status = 'Report-Ready';
+            appt.clinicLabReferral.reportIsReady = true;
+            appt.clinicLabReferral.reportReadyAt = appt.clinicLabReferral.reportReadyAt || now;
+
+            if (!appt.clinicalSummary) appt.clinicalSummary = {};
+            const prevReports = Array.isArray(appt.clinicalSummary.uploadedReports) ? appt.clinicalSummary.uploadedReports : [];
+            appt.clinicalSummary.uploadedReports = Array.from(new Set([...prevReports, uploadedFilePath]));
+
+            appt.markModified('clinicLabReferral');
+            await appt.save();
+
+            const notifyDoctorId = appt.clinicLabReferral.sentBy || appt.doctorId;
+            Promise.allSettled([
+                appt.userId
+                    ? sendPushNotification(appt.userId, 'user', "🎉 Diagnostic Reports Ready!", `Lab report for appointment #${appt.bookingId} is uploaded and ready.`, { appointmentId: String(appt._id), type: 'CLINIC_LAB_REPORT_READY' })
+                    : Promise.resolve(),
+                notifyDoctorId
+                    ? sendPushNotification(notifyDoctorId, 'doctor', "Lab Report Ready", `Lab report for patient #${appt.bookingId} has been uploaded.`, { appointmentId: String(appt._id), type: 'CLINIC_LAB_REPORT_READY' })
+                    : Promise.resolve()
+            ]).catch(() => {});
+
+            return res.status(200).json({
+                success: true,
+                message: `Report for ${targetPatientName} uploaded successfully.`,
+                bookingStatus: appt.clinicLabReferral.status,
+                reportIsReady: true,
+                reportReadyAt: appt.clinicLabReferral.reportReadyAt,
+                patientReports: appt.clinicLabReferral.patientReports,
+                data: appt
+            });
+        }
+
+        const booking = resolved.booking;
+        const { normalizedPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
         const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
 
         const patientIndex = booking.patients.findIndex(
             p => String(p.patientId) === targetPatientId || String(p._id) === targetPatientId
         );
-        let targetPatientName = targetPatient?.name || "Patient";
+        let targetPatientName = normalizedPatient?.name || "Patient";
 
         if (patientIndex > -1) {
             booking.patients[patientIndex].medicalReport = uploadedFilePath;
@@ -1483,30 +1547,22 @@ const uploadReport = async (req, res) => {
         const totalPatientsCount = booking.patients.length;
         const reportsCount = booking.patientReports.length;
 
-        if (reportsCount >= totalPatientsCount) {
-            booking.status = 'Completed';
-        } else {
-            booking.status = 'Report Generated';
-        }
-
+        booking.status = reportsCount >= totalPatientsCount ? 'Completed' : 'Report Generated';
         booking.reportIsReady = true;
-        booking.reportReadyAt = booking.reportReadyAt || new Date();
+        booking.reportReadyAt = booking.reportReadyAt || now;
 
         await booking.save();
 
         if (booking.userId) {
             try {
                 const isAllDone = booking.status === 'Completed';
-                const notifTitle = isAllDone ? "🎉 Diagnostic Reports Ready!" : "📄 New Test Report Uploaded";
-                const notifMsg = isAllDone 
-                    ? `All test reports for Booking #${booking.bookingId} have been uploaded and finalized.`
-                    : `Report for ${targetPatientName} has been uploaded. Other reports are in progress.`;
-
                 await sendPushNotification(
                     booking.userId,
                     'user',
-                    notifTitle,
-                    notifMsg,
+                    isAllDone ? "🎉 Diagnostic Reports Ready!" : "📄 New Test Report Uploaded",
+                    isAllDone 
+                        ? `All test reports for Booking #${booking.bookingId} have been uploaded and finalized.`
+                        : `Report for ${targetPatientName} has been uploaded. Other reports are in progress.`,
                     { bookingId: booking._id.toString(), type: 'lab_report_uploaded' }
                 );
             } catch (e) {}
@@ -1528,7 +1584,6 @@ const uploadReport = async (req, res) => {
     }
 };
 
-
 // Helper 1: Resolve LabBooking by MongoDB _id OR bookingId (ORD-...)
 const findLabBookingByOrderId = async (orderId, labId = null, populateLab = false) => {
     const cleanId = String(orderId || '').trim();
@@ -1549,9 +1604,9 @@ const findLabBookingByOrderId = async (orderId, labId = null, populateLab = fals
     return q;
 };
 
-// Helper 2: Resolve Target Patient & Gender Safely
-const resolveReportPatient = (booking, patientId = null) => {
-    const patients = Array.isArray(booking?.patients) ? booking.patients : [];
+// Helper 2: Resolve Target Patient & Gender Safely (Works for both LabBooking & Clinic Appointment)
+const resolveReportPatient = (doc, patientId = null, fallbackUser = null) => {
+    const patients = Array.isArray(doc?.patients) ? doc.patients : [];
     let targetPatient = null;
 
     if (patientId && patients.length > 0) {
@@ -1559,7 +1614,7 @@ const resolveReportPatient = (booking, patientId = null) => {
         targetPatient = patients.find((p) =>
             (p.patientId && String(p.patientId) === cleanPid) ||
             (p._id && String(p._id) === cleanPid) ||
-            (cleanPid.toLowerCase() === 'self' && String(p.relation || '').toLowerCase() === 'self')
+            (cleanPid.toLowerCase() === 'self' && (p.isMainUser || String(p.relation || '').toLowerCase() === 'self'))
         ) || null;
     }
 
@@ -1567,18 +1622,37 @@ const resolveReportPatient = (booking, patientId = null) => {
         targetPatient = patients[0];
     }
 
+    const rawGender = targetPatient?.gender || fallbackUser?.gender || '';
     let detectedGender = 'Both';
-    if (targetPatient?.gender) {
-        const g = String(targetPatient.gender).trim().toLowerCase();
+    if (rawGender) {
+        const g = String(rawGender).trim().toLowerCase();
         if (g === 'male' || g === 'm') detectedGender = 'Male';
         else if (g === 'female' || g === 'f') detectedGender = 'Female';
     }
 
     const resolvedPatientKey = targetPatient?.patientId
         ? String(targetPatient.patientId)
-        : (targetPatient?._id ? String(targetPatient._id) : 'Self');
+        : ((targetPatient?.isMainUser || String(targetPatient?.relation || '').toLowerCase() === 'self')
+            ? 'Self'
+            : (targetPatient?._id ? String(targetPatient._id) : 'Self'));
 
-    return { targetPatient, detectedGender, resolvedPatientKey };
+    let resolvedName = targetPatient?.name || targetPatient?.patientName || fallbackUser?.name || "Patient";
+    if (
+        (resolvedName.toLowerCase().includes('myself') || resolvedName.toLowerCase() === 'self') &&
+        fallbackUser?.name
+    ) {
+        resolvedName = fallbackUser.name;
+    }
+
+    const normalizedPatient = targetPatient ? {
+        patientId: resolvedPatientKey,
+        name: resolvedName,
+        age: targetPatient.age || targetPatient.patientAge || fallbackUser?.age || 30,
+        gender: targetPatient.gender || fallbackUser?.gender || "Both",
+        relation: targetPatient.relation || "Self"
+    } : null;
+
+    return { targetPatient, normalizedPatient, detectedGender, resolvedPatientKey };
 };
 
 // Helper 3: Evaluate NORMAL / ATTENTION Status & Flag for Numeric Parameters
@@ -1751,26 +1825,59 @@ const getReportData = async (req, res) => {
         const { patientId } = req.query;
         const labId = req.user?.id || req.user?._id;
 
-        const bookingDoc = await findLabBookingByOrderId(orderId, labId, true);
-        if (!bookingDoc) {
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({ success: false, message: "Booking not found." });
+        }
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'.`
+            });
+        }
+
+        const isClinicReferral = resolved.sourceType === 'ClinicAppointmentReferral';
+        let doc = null;
+        let labDoc = null;
+        let fallbackUser = null;
+
+        if (isClinicReferral) {
+            doc = await Appointment.findById(resolved.appointment._id)
+                .populate('userId', 'name phone gender age')
+                .populate('doctorId', 'name speciality')
+                .populate('clinicLabReferral.sentBy', 'name speciality')
+                .lean();
+            fallbackUser = doc?.userId || null;
+            const targetLabId = doc?.clinicLabReferral?.labId || labId;
+            labDoc = await Lab.findById(targetLabId).lean();
+        } else {
+            doc = await LabBooking.findById(resolved.booking._id)
+                .populate('labId')
+                .lean();
+            labDoc = doc?.labId || await Lab.findById(labId).lean();
+        }
+
+        if (!doc) {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        const booking = bookingDoc.toObject();
-        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const { normalizedPatient, resolvedPatientKey } = resolveReportPatient(doc, patientId, fallbackUser);
 
-        // 1. Fetch specific draft values partitioned by patientId (with safe fallbacks)
+        // 1. Fetch specific draft values partitioned by patientId
+        const testResultsSource = isClinicReferral ? doc.clinicLabReferral?.testResults : doc.testResults;
         let testResults = null;
-        if (booking.testResults && typeof booking.testResults === 'object') {
-            if (patientId && booking.testResults[patientId] !== undefined) {
-                testResults = booking.testResults[patientId];
-            } else if (booking.testResults[resolvedPatientKey] !== undefined) {
-                testResults = booking.testResults[resolvedPatientKey];
-            } else if (booking.testResults['default'] !== undefined) {
-                testResults = booking.testResults['default'];
+        if (testResultsSource && typeof testResultsSource === 'object') {
+            if (patientId && testResultsSource[patientId] !== undefined) {
+                testResults = testResultsSource[patientId];
+            } else if (testResultsSource[resolvedPatientKey] !== undefined) {
+                testResults = testResultsSource[resolvedPatientKey];
+            } else if (testResultsSource['Self'] !== undefined) {
+                testResults = testResultsSource['Self'];
+            } else if (testResultsSource['default'] !== undefined) {
+                testResults = testResultsSource['default'];
             } else {
-                const keys = Object.keys(booking.testResults);
-                testResults = keys.length > 0 ? booking.testResults[keys[0]] : null;
+                const keys = Object.keys(testResultsSource);
+                testResults = keys.length > 0 ? testResultsSource[keys[0]] : null;
             }
         }
 
@@ -1781,7 +1888,6 @@ const getReportData = async (req, res) => {
         } else if (testResults && Array.isArray(testResults.values)) {
             draftList = testResults.values;
         } else if (testResults && typeof testResults === 'object') {
-            // If stored as { "CBC": [...params] } or { "CBC": { parameters: [...] } }
             draftList = Object.entries(testResults).map(([tName, val]) => ({
                 testName: tName,
                 parameters: Array.isArray(val) ? val : (Array.isArray(val?.parameters) ? val.parameters : [])
@@ -1836,8 +1942,8 @@ const getReportData = async (req, res) => {
                             unit: param.unit || "",
                             minRef: param.minRef || "",
                             maxRef: param.maxRef || "",
-                            status: evalResult.status, // 'NORMAL' | 'ATTENTION' | 'N/A'
-                            flag: evalResult.flag,     // 'Normal' | 'Low' | 'High' | ''
+                            status: evalResult.status,
+                            flag: evalResult.flag,
                             isAbnormal: evalResult.isAbnormal
                         });
 
@@ -1854,12 +1960,20 @@ const getReportData = async (req, res) => {
 
         const healthScore = evaluatedCount > 0 ? Math.round((normalCount / evaluatedCount) * 100) : null;
 
-        // 3. Conditional Address String Builder
-        let reportCollectionAddress = null;
-        if (booking.collectionType === 'Home Collection') {
-            const addr = booking.address;
-            if (addr) {
-                reportCollectionAddress = [
+        // 3. Collection Type & Address String Builder
+        const isHome = isClinicReferral
+            ? doc.clinicLabReferral?.collectionType === 'homeCollection'
+            : doc.collectionType === 'Home Collection';
+
+        const displayCollectionType = isHome ? 'Home Collection' : 'Visit Lab';
+        let reportCollectionAddress = "Walk-In (Visit Lab)";
+
+        if (isHome) {
+            const addr = isClinicReferral
+                ? (doc.clinicLabReferral?.collectionAddress || doc.address)
+                : doc.address;
+            if (addr && (addr.houseNo || addr.sector || addr.city || addr.fullAddress)) {
+                reportCollectionAddress = addr.fullAddress || [
                     addr.houseNo,
                     addr.sector,
                     addr.landmark,
@@ -1873,46 +1987,54 @@ const getReportData = async (req, res) => {
             } else {
                 reportCollectionAddress = "Home Collection (Address Details Missing)";
             }
-        } else {
-            reportCollectionAddress = "Walk-In (Visit Lab)";
         }
 
-        const resolvedSampleType = draftList[0]?.sampleType || (booking.Vial ? `Blood (${booking.Vial})` : 'Blood');
+        const sampleMeta = isClinicReferral ? (doc.clinicLabReferral || {}) : doc;
+        const resolvedSampleType = draftList[0]?.sampleType || (sampleMeta.Vial ? `Blood (${sampleMeta.Vial})` : 'Blood');
+        const resolvedReferredBy = isClinicReferral
+            ? (doc.clinicLabReferral?.sentBy?.name || doc.doctorId?.name || 'Clinic Doctor')
+            : (doc.bookingType === 'Prescription-Based' ? 'Doctor Prescription' : 'Self');
+
+        const formattedPatients = (doc.patients || []).map(p => ({
+            _id: p._id,
+            patientId: p.patientId || ((p.isMainUser || String(p.relation || '').toLowerCase() === 'self') ? 'Self' : String(p._id)),
+            name: p.name || p.patientName || fallbackUser?.name || "Patient",
+            age: p.age || p.patientAge || 30,
+            gender: p.gender || "Both",
+            relation: p.relation || "Self",
+            medicalReport: p.medicalReport || null
+        }));
 
         res.json({
             success: true,
             data: {
-                bookingId: booking.bookingId,
-                appointmentId: booking._id,
-                appointmentDate: booking.appointmentDate,
-                barcode: booking.barcode || booking.bookingId,
-                collectionType: booking.collectionType,
+                bookingId: doc.bookingId,
+                appointmentId: doc._id,
+                appointmentDate: doc.appointmentDate,
+                barcode: doc.barcode || doc.bookingId,
+                collectionType: displayCollectionType,
                 collectionAddress: reportCollectionAddress,
-                referredBy: booking.bookingType === 'Prescription-Based' ? 'Doctor Prescription' : 'Self',
+                referredBy: resolvedReferredBy,
                 sampleType: resolvedSampleType,
-                nameOfTest: booking.nameOfTest || "",
-                Vial: booking.Vial || "",
-                sampleQuantity: booking.sampleQuantity || "",
-                sampleDetails: booking.sampleDetails || [],
-                sampleCollectedOn: booking.collectedAt || null,
-                sampleReceivedOn: booking.sampleDeliveredToLabAt || booking.depositedAt || null,
-                reportGeneratedOn: booking.reportReadyAt || new Date(),
-                reportIsReady: Boolean(booking.reportIsReady || booking.status === 'Report Generated' || booking.status === 'Completed'),
-                labName: booking.labId?.name || "HealthKangaroo Labs",
-                labAddress: `${booking.labId?.city || ''}, ${booking.labId?.state || ''}`,
-                labProfileImage: booking.labId?.profileImage || null,
-                nablNumber: booking.labId?.documents?.nablNumber || "",
-                signatureImage: booking.labId?.signatureImage || null,
+                nameOfTest: sampleMeta.nameOfTest || "",
+                Vial: sampleMeta.Vial || "",
+                sampleQuantity: sampleMeta.sampleQuantity || "",
+                sampleDetails: sampleMeta.sampleDetails || [],
+                sampleCollectedOn: isClinicReferral ? (sampleMeta.sampleCollectedAt || null) : (doc.collectedAt || null),
+                sampleReceivedOn: isClinicReferral ? (sampleMeta.sampleCollectedAt || null) : (doc.sampleDeliveredToLabAt || doc.depositedAt || null),
+                reportGeneratedOn: sampleMeta.reportReadyAt || new Date(),
+                reportIsReady: isClinicReferral
+                    ? Boolean(sampleMeta.reportIsReady || sampleMeta.status === 'Report-Ready')
+                    : Boolean(doc.reportIsReady || doc.status === 'Report Generated' || doc.status === 'Completed'),
+                labName: labDoc?.name || "HealthKangaroo Labs",
+                labAddress: `${labDoc?.city || ''}, ${labDoc?.state || ''}`,
+                labProfileImage: labDoc?.profileImage || null,
+                nablNumber: labDoc?.documents?.nablNumber || "",
+                signatureImage: labDoc?.signatureImage || null,
                 healthScore,
                 keyParametersSummary,
-                currentPatient: targetPatient ? {
-                    patientId: targetPatient.patientId || targetPatient._id || "Self",
-                    name: targetPatient.name,
-                    age: targetPatient.age || 30,
-                    gender: targetPatient.gender || "Both",
-                    relation: targetPatient.relation || "Self"
-                } : null,
-                patients: booking.patients, 
+                currentPatient: normalizedPatient,
+                patients: formattedPatients,
                 testResults: draftList.length > 0 ? draftList : testResults
             }
         });
@@ -1925,12 +2047,11 @@ const getReportData = async (req, res) => {
 
 // @desc    Upload Compiled Client-Side Smart Report PDF (Multi-Patient Safe)
 // @route   POST /provider/labs/upload-client-pdf/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab / clinic-lab)
 const uploadClientGeneratedPDF = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.body;
-        const labId = req.user.id;
 
         if (!req.file) {
             return res.status(400).json({ success: false, message: "PDF reportFile is required." });
@@ -1938,18 +2059,83 @@ const uploadClientGeneratedPDF = async (req, res) => {
 
         const cleanPdfPath = req.file.path.replace(/\\/g, "/");
 
-        const booking = await findLabBookingByOrderId(orderId, labId);
-        if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking not found or unauthorized access." });
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({ success: false, message: "Booking record not found or unauthorized." });
+        }
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'.`
+            });
         }
 
-        const { targetPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
+        const now = new Date();
+
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            const { normalizedPatient, resolvedPatientKey } = resolveReportPatient(appt, patientId);
+            const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
+            const targetPatientName = normalizedPatient?.name || "Patient";
+
+            if (!Array.isArray(appt.clinicLabReferral.patientReports)) {
+                appt.clinicLabReferral.patientReports = [];
+            }
+
+            const idx = appt.clinicLabReferral.patientReports.findIndex(pr => String(pr.patientId) === targetPatientId);
+            if (idx > -1) {
+                appt.clinicLabReferral.patientReports[idx].reportFile = cleanPdfPath;
+                appt.clinicLabReferral.patientReports[idx].patientName = targetPatientName;
+            } else {
+                appt.clinicLabReferral.patientReports.push({
+                    patientId: targetPatientId,
+                    patientName: targetPatientName,
+                    reportFile: cleanPdfPath
+                });
+            }
+
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || new mongoose.Types.ObjectId(req.user.id);
+            appt.clinicLabReferral.reportFile = cleanPdfPath;
+            appt.clinicLabReferral.status = 'Report-Ready';
+            appt.clinicLabReferral.reportIsReady = true;
+            appt.clinicLabReferral.reportReadyAt = appt.clinicLabReferral.reportReadyAt || now;
+
+            if (!appt.clinicalSummary) appt.clinicalSummary = {};
+            const prevReports = Array.isArray(appt.clinicalSummary.uploadedReports) ? appt.clinicalSummary.uploadedReports : [];
+            appt.clinicalSummary.uploadedReports = Array.from(new Set([...prevReports, cleanPdfPath]));
+
+            appt.markModified('clinicLabReferral');
+            await appt.save();
+
+            const notifyDoctorId = appt.clinicLabReferral.sentBy || appt.doctorId;
+            Promise.allSettled([
+                appt.userId
+                    ? sendPushNotification(appt.userId, 'user', "📄 Smart Report Compiled!", `Diagnostic Smart Report for ${targetPatientName} has been compiled and is ready to view.`, { appointmentId: String(appt._id), type: 'CLINIC_LAB_REPORT_READY' })
+                    : Promise.resolve(),
+                notifyDoctorId
+                    ? sendPushNotification(notifyDoctorId, 'doctor', "Smart Report Ready", `Diagnostic Smart Report for ${targetPatientName} (#${appt.bookingId}) is ready.`, { appointmentId: String(appt._id), type: 'CLINIC_LAB_REPORT_READY' })
+                    : Promise.resolve()
+            ]).catch(() => {});
+
+            return res.status(200).json({
+                success: true,
+                message: `Smart Report for ${targetPatientName} compiled successfully!`,
+                reportUrl: cleanPdfPath,
+                bookingStatus: appt.clinicLabReferral.status,
+                reportIsReady: true,
+                reportReadyAt: appt.clinicLabReferral.reportReadyAt,
+                patientReports: appt.clinicLabReferral.patientReports
+            });
+        }
+
+        const booking = resolved.booking;
+        const { normalizedPatient, resolvedPatientKey } = resolveReportPatient(booking, patientId);
         const targetPatientId = patientId ? String(patientId).trim() : resolvedPatientKey;
 
         const patientIndex = booking.patients.findIndex(
             p => String(p.patientId) === targetPatientId || String(p._id) === targetPatientId
         );
-        let targetPatientName = targetPatient?.name || "Patient";
+        let targetPatientName = normalizedPatient?.name || "Patient";
 
         if (patientIndex > -1) {
             booking.patients[patientIndex].medicalReport = cleanPdfPath;
@@ -1977,14 +2163,9 @@ const uploadClientGeneratedPDF = async (req, res) => {
         const totalPatientsCount = booking.patients.length;
         const reportsCount = booking.patientReports.length;
 
-        if (reportsCount >= totalPatientsCount) {
-            booking.status = 'Completed';
-        } else {
-            booking.status = 'Report Generated';
-        }
-
+        booking.status = reportsCount >= totalPatientsCount ? 'Completed' : 'Report Generated';
         booking.reportIsReady = true;
-        booking.reportReadyAt = booking.reportReadyAt || new Date();
+        booking.reportReadyAt = booking.reportReadyAt || now;
 
         await booking.save();
 
@@ -2026,48 +2207,84 @@ const getReportTemplatesForBooking = async (req, res) => {
         const { patientId } = req.query;
         const labId = req.user?.id || req.user?._id;
 
-        const cleanId = String(orderId || '').trim();
-        const idQuery = isStrictObjectId(cleanId)
-            ? { $or: [{ _id: new mongoose.Types.ObjectId(cleanId) }, { bookingId: cleanId }] }
-            : { bookingId: cleanId };
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
 
-        const booking = await LabBooking.findOne(idQuery)
-            .populate({
-                path: 'items.packages.packageId',
-                populate: {
-                    path: 'tests',
-                    model: 'MasterLabTest',
-                    select: 'testName mainCategory category sampleType parameters'
-                }
-            })
-            .populate({
-                path: 'items.tests.testId',
-                select: 'testName masterTestId mainCategory sampleType customParameters'
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
             });
+        }
 
-        if (!booking) {
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
 
-        const { detectedGender } = resolveReportPatient(booking, patientId);
+        let doc = null;
+        let allBookedNames = [];
+        let effectiveLabId = labId;
 
-        // Extract standalone tests, package-included tests, and nameOfTest/sampleDetails fallback
-        const testNames = (booking.items?.tests || [])
-            .map(t => t.name || t.nameOfTest || t.testId?.testName)
-            .filter(Boolean);
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            doc = resolved.appointment;
+            effectiveLabId = doc.clinicLabReferral?.labId || labId;
 
-        const packageTestNames = [];
-        if (booking.items?.packages) {
-            booking.items.packages.forEach(p => {
-                if (p.packageId && Array.isArray(p.packageId.tests)) {
-                    p.packageId.tests.forEach(nt => {
-                        if (nt?.testName) packageTestNames.push(nt.testName);
-                    });
+            const refTests = Array.isArray(doc.clinicLabReferral?.tests) ? doc.clinicLabReferral.tests : [];
+            const pkgIds = refTests.map(t => t.packageId).filter(Boolean);
+            const labPackages = pkgIds.length > 0
+                ? await LabPackage.find({ _id: { $in: pkgIds } })
+                    .populate({ path: 'tests', model: 'MasterLabTest', select: 'testName' })
+                    .lean()
+                : [];
+
+            const pkgTestNames = [];
+            labPackages.forEach(p => {
+                if (Array.isArray(p.tests)) {
+                    p.tests.forEach(nt => { if (nt?.testName) pkgTestNames.push(nt.testName); });
                 }
             });
+
+            const directNames = refTests
+                .filter(t => t.isTicked !== false && t.isAvailable !== false)
+                .map(t => t.name || t.nameOfTest)
+                .filter(Boolean);
+
+            allBookedNames = Array.from(new Set([...directNames, ...pkgTestNames]));
+        } else {
+            doc = await LabBooking.findById(resolved.booking._id)
+                .populate({
+                    path: 'items.packages.packageId',
+                    populate: {
+                        path: 'tests',
+                        model: 'MasterLabTest',
+                        select: 'testName mainCategory category sampleType parameters'
+                    }
+                })
+                .populate({
+                    path: 'items.tests.testId',
+                    select: 'testName masterTestId mainCategory sampleType customParameters'
+                });
+
+            effectiveLabId = doc.labId || labId;
+
+            const testNames = (doc.items?.tests || [])
+                .map(t => t.name || t.nameOfTest || t.testId?.testName)
+                .filter(Boolean);
+
+            const packageTestNames = [];
+            if (doc.items?.packages) {
+                doc.items.packages.forEach(p => {
+                    if (p.packageId && Array.isArray(p.packageId.tests)) {
+                        p.packageId.tests.forEach(nt => {
+                            if (nt?.testName) packageTestNames.push(nt.testName);
+                        });
+                    }
+                });
+            }
+
+            allBookedNames = Array.from(new Set([...testNames, ...packageTestNames]));
         }
 
-        const allBookedNames = Array.from(new Set([...testNames, ...packageTestNames]));
+        const { detectedGender } = resolveReportPatient(doc, patientId);
 
         if (allBookedNames.length === 0) {
             return res.json({
@@ -2078,7 +2295,6 @@ const getReportTemplatesForBooking = async (req, res) => {
             });
         }
 
-        // Safe fuzzy regexes (supports short names like T3, T4, CBC, HbA1c, etc.)
         const regexQueries = allBookedNames.map(name => {
             const cleanName = name.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim();
             const words = cleanName.split(/\s+/).filter(w => w.length >= 2);
@@ -2086,7 +2302,6 @@ const getReportTemplatesForBooking = async (req, res) => {
             return new RegExp(words.join('.*'), 'i');
         });
 
-        // Fetch MasterLabTest details for category/department & fallback parameters
         const masterTests = await MasterLabTest.find({
             $or: [
                 { testName: { $in: allBookedNames } },
@@ -2105,7 +2320,6 @@ const getReportTemplatesForBooking = async (req, res) => {
             };
         });
 
-        // Fix: Match gender OR 'Both' OR documents where gender field does not exist / is null
         const templates = await MasterReportTemplate.find({
             $and: [
                 {
@@ -2132,9 +2346,8 @@ const getReportTemplatesForBooking = async (req, res) => {
         };
         templates.sort((a, b) => rankGender(a.gender) - rankGender(b.gender));
 
-        // Fetch Lab's saved custom parameters for these tests
         const customLabTests = await LabTest.find({
-            labId: booking.labId || labId,
+            labId: effectiveLabId,
             $or: [
                 { testName: { $in: allBookedNames } },
                 { testName: { $in: regexQueries } }
@@ -2177,7 +2390,6 @@ const getReportTemplatesForBooking = async (req, res) => {
             };
         });
 
-        // Fallback: If a booked test has customParameters or MasterLabTest.parameters[] even without a MasterReportTemplate
         allBookedNames.forEach(bookedName => {
             const lowerBooked = bookedName.trim().toLowerCase();
             const alreadyPresent = Object.keys(formattedTemplates).some(
@@ -2235,7 +2447,7 @@ const getReportTemplatesForBooking = async (req, res) => {
 
 // @desc    Lab Technician saves observed test values draft in LIMS console
 // @route   POST /provider/labs/save-draft/:orderId
-// @access  Private (Lab)
+// @access  Private (Lab and Clinic Lab Referral)
 const saveDraftResults = async (req, res) => {
     try {
         const { orderId } = req.params;
@@ -2246,42 +2458,87 @@ const saveDraftResults = async (req, res) => {
             return res.status(400).json({ success: false, message: "testValues payload is required." });
         }
 
-        const booking = await findLabBookingByOrderId(orderId, labId);
-        if (!booking) {
-            return res.status(404).json({ success: false, message: "Booking record not found or unauthorized." });
-        }
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
 
-        // Allow walk-in ('Sample Collected') + home-collection ('Sample Delivered to Lab' / 'Sample Deposited')
-        const allowedDraftStatuses = [
-            'Sample Collected',
-            'Sample Delivered to Lab',
-            'Sample Deposited',
-            'Testing',
-            'Report Generated',
-            'Completed'
-        ];
-
-        if (['Sample Collected', 'Sample Delivered to Lab', 'Sample Deposited'].includes(booking.status)) {
-            booking.status = 'Testing';
-        } else if (!allowedDraftStatuses.includes(booking.status)) {
-            return res.status(400).json({ 
-                success: false, 
-                message: `Cannot enter test results. Sample must be collected or delivered to lab first (Current Status: '${booking.status}').` 
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'. Patient payment must be completed first.`
             });
         }
 
-        if (!booking.testResults || typeof booking.testResults !== 'object') {
-            booking.testResults = {};
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
+            return res.status(404).json({ success: false, message: "Booking record not found or unauthorized." });
         }
 
-        const { resolvedPatientKey } = resolveReportPatient(booking, patientId);
-        const targetPatientKey = (patientId && String(patientId).trim() !== '')
-            ? String(patientId).trim()
-            : resolvedPatientKey;
+        let targetPatientKey = 'Self';
+        let currentStatus = '';
 
-        booking.testResults[targetPatientKey] = testValues;
-        booking.markModified('testResults');
-        await booking.save();
+        if (resolved.sourceType === 'ClinicAppointmentReferral') {
+            const appt = resolved.appointment;
+            if (
+                appt.clinicLabReferral?.acceptanceStatus === 'Rejected' ||
+                appt.clinicLabReferral?.status === 'Cancelled' ||
+                ['Cancelled-By-User', 'Cancelled-By-Doctor', 'Cancelled-By-Clinic', 'No-Show'].includes(appt.status)
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot enter test results because referral/appointment is '${appt.clinicLabReferral?.status || appt.status}'.`
+                });
+            }
+
+            if (!appt.clinicLabReferral.testResults || typeof appt.clinicLabReferral.testResults !== 'object') {
+                appt.clinicLabReferral.testResults = {};
+            }
+
+            const { resolvedPatientKey } = resolveReportPatient(appt, patientId);
+            targetPatientKey = (patientId && String(patientId).trim() !== '')
+                ? String(patientId).trim()
+                : resolvedPatientKey;
+
+            appt.clinicLabReferral.labId = appt.clinicLabReferral.labId || new mongoose.Types.ObjectId(labId);
+            appt.clinicLabReferral.acceptanceStatus = 'Accepted';
+            appt.clinicLabReferral.respondedAt = appt.clinicLabReferral.respondedAt || new Date();
+            appt.clinicLabReferral.testResults[targetPatientKey] = testValues;
+            appt.markModified('clinicLabReferral');
+            await appt.save();
+
+            currentStatus = appt.clinicLabReferral.status;
+        } else {
+            const booking = resolved.booking;
+            const allowedDraftStatuses = [
+                'Sample Collected',
+                'Sample Delivered to Lab',
+                'Sample Deposited',
+                'Testing',
+                'Report Generated',
+                'Completed'
+            ];
+
+            if (['Sample Collected', 'Sample Delivered to Lab', 'Sample Deposited'].includes(booking.status)) {
+                booking.status = 'Testing';
+            } else if (!allowedDraftStatuses.includes(booking.status)) {
+                return res.status(400).json({ 
+                    success: false, 
+                    message: `Cannot enter test results. Sample must be collected or delivered to lab first (Current Status: '${booking.status}').` 
+                });
+            }
+
+            if (!booking.testResults || typeof booking.testResults !== 'object') {
+                booking.testResults = {};
+            }
+
+            const { resolvedPatientKey } = resolveReportPatient(booking, patientId);
+            targetPatientKey = (patientId && String(patientId).trim() !== '')
+                ? String(patientId).trim()
+                : resolvedPatientKey;
+
+            booking.testResults[targetPatientKey] = testValues;
+            booking.markModified('testResults');
+            await booking.save();
+
+            currentStatus = booking.status;
+        }
 
         // Optional: Persist custom sub-parameters added by Lab to LabTest.customParameters for future bookings
         if (saveCustomToLabTest === true || saveCustomToLabTest === 'true') {
@@ -2326,32 +2583,40 @@ const saveDraftResults = async (req, res) => {
 
         res.status(200).json({
             success: true,
-            message: "Test results draft saved successfully in LIMS. Status updated to Testing.",
-            status: booking.status,
+            message: "Test results draft saved successfully in LIMS.",
+            status: currentStatus,
             patientId: targetPatientKey,
-            data: booking.testResults[targetPatientKey]
+            data: testValues
         });
     } catch (error) {
         console.error("Save Draft Results Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
-
 // 5. FETCH SAVED DRAFT RESULTS (Partitioned by Patient ID)
 // endpoint: GET /provider/labs/get-draft/:orderId?patientId=...
 const getDraftResults = async (req, res) => {
     try {
         const { orderId } = req.params;
         const { patientId } = req.query;
-        const labId = req.user?.id || req.user?._id;
 
-        const booking = await findLabBookingByOrderId(orderId, labId);
-        if (!booking) {
+        const resolved = await resolveLabOrderForAssignment(orderId, req.user);
+        if (resolved.sourceType === 'NotFound' || resolved.sourceType === 'MissingConvertedBooking') {
             return res.status(404).json({ success: false, message: "Booking not found." });
         }
+        if (resolved.sourceType === 'UnpaidPrescription') {
+            return res.status(400).json({
+                success: false,
+                message: `Prescription request #${resolved.prescRequest.requestId} is currently '${resolved.prescRequest.status}'.`
+            });
+        }
 
-        const { resolvedPatientKey } = resolveReportPatient(booking, patientId);
-        const testResultsMap = booking.testResults || {};
+        const doc = resolved.sourceType === 'ClinicAppointmentReferral' ? resolved.appointment : resolved.booking;
+        const { resolvedPatientKey } = resolveReportPatient(doc, patientId);
+
+        const testResultsMap = (resolved.sourceType === 'ClinicAppointmentReferral'
+            ? doc.clinicLabReferral?.testResults
+            : doc.testResults) || {};
 
         let rawDraft = null;
         if (patientId && testResultsMap[patientId] !== undefined) {
@@ -3446,31 +3711,13 @@ const getPhlebotomistActiveDetail = async (req, res) => {
     }
 };
 
-
 // @desc    Add Custom Parameter Field(s) under a Lab's Test
 // @route   POST /provider/labs/report-templates/custom-parameter
-// @access  Private (Lab)
+// @access  Private (Lab / clinic-lab)
 const addCustomParameterToLabTest = async (req, res) => {
     try {
         const labId = req.user.id;
-        const { labTestId, testName, parameters, name, unit, minRef, maxRef, type, method, machine, interpretation } = req.body || {};
-
-        let labTest = null;
-        if (labTestId && isStrictObjectId(String(labTestId))) {
-            labTest = await LabTest.findOne({ _id: labTestId, labId });
-        } else if (testName && String(testName).trim() !== '') {
-            labTest = await LabTest.findOne({
-                labId,
-                testName: new RegExp(`^${String(testName).replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim()}$`, 'i')
-            });
-        }
-
-        if (!labTest) {
-            return res.status(404).json({
-                success: false,
-                message: "LabTest not found in your lab catalog. Please provide a valid labTestId or testName."
-            });
-        }
+        const { labTestId, masterTestId, testName, parameters, name, unit, minRef, maxRef, type, method, machine, interpretation } = req.body || {};
 
         const incomingParams = Array.isArray(parameters) && parameters.length > 0
             ? parameters
@@ -3483,19 +3730,95 @@ const addCustomParameterToLabTest = async (req, res) => {
             });
         }
 
+        const escapeRx = (s) => String(s).replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&').trim();
+        let labTest = null;
+
+        // 1. Try direct ID match (_id or masterTestId) in Lab's own catalog
+        if (labTestId && isStrictObjectId(String(labTestId))) {
+            labTest = await LabTest.findOne({
+                labId,
+                $or: [{ _id: labTestId }, { masterTestId: labTestId }]
+            });
+        } else if (masterTestId && isStrictObjectId(String(masterTestId))) {
+            labTest = await LabTest.findOne({ labId, masterTestId });
+        }
+
+        // 2. Try exact or fuzzy testName match in Lab's own catalog
+        if (!labTest && testName && String(testName).trim() !== '') {
+            const cleanName = String(testName).trim();
+            const exactRx = new RegExp(`^${escapeRx(cleanName)}$`, 'i');
+            labTest = await LabTest.findOne({ labId, testName: exactRx });
+
+            if (!labTest) {
+                // Fuzzy word match e.g. "Complete Blood Count (CBC)" <-> "Complete Blood Count"
+                const words = cleanName.replace(/[()]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
+                if (words.length > 0) {
+                    const fuzzyRx = new RegExp(words.map(escapeRx).join('.*'), 'i');
+                    labTest = await LabTest.findOne({ labId, testName: fuzzyRx });
+                }
+            }
+        }
+
+        // 3. Fallback: If not yet added in LabTest (common for Clinic Lab), check MasterLabTest & auto-link
+        if (!labTest) {
+            let masterTest = null;
+            const candidateId = masterTestId || labTestId;
+
+            if (candidateId && isStrictObjectId(String(candidateId))) {
+                masterTest = await MasterLabTest.findById(candidateId).lean();
+            } else if (testName && String(testName).trim() !== '') {
+                const cleanName = String(testName).trim();
+                masterTest = await MasterLabTest.findOne({
+                    testName: new RegExp(`^${escapeRx(cleanName)}$`, 'i')
+                }).lean();
+
+                if (!masterTest) {
+                    const words = cleanName.replace(/[()]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
+                    if (words.length > 0) {
+                        masterTest = await MasterLabTest.findOne({
+                            testName: new RegExp(words.map(escapeRx).join('.*'), 'i')
+                        }).lean();
+                    }
+                }
+            }
+
+            if (masterTest) {
+                labTest = await LabTest.create({
+                    labId,
+                    masterTestId: masterTest._id,
+                    testName: masterTest.testName,
+                    mainCategory: masterTest.mainCategory || 'Pathology',
+                    sampleType: masterTest.sampleType || 'Blood',
+                    precaution: masterTest.pretestPreparation || '',
+                    amount: Number(masterTest.standardMRP || 0),
+                    discountPercent: 0,
+                    discountPrice: Number(masterTest.standardMRP || 0),
+                    isActive: true,
+                    customParameters: []
+                });
+            }
+        }
+
+        if (!labTest) {
+            return res.status(404).json({
+                success: false,
+                message: "LabTest not found in your lab catalog or master catalog. Please provide a valid labTestId or testName."
+            });
+        }
+
         if (!Array.isArray(labTest.customParameters)) {
             labTest.customParameters = [];
         }
 
         incomingParams.forEach(p => {
             if (!p || !p.name || String(p.name).trim() === '') return;
-            const cleanName = String(p.name).trim();
+            const cleanParamName = String(p.name).trim();
             const existingIdx = labTest.customParameters.findIndex(
-                cp => cp.name.trim().toLowerCase() === cleanName.toLowerCase()
+                cp => cp.name.trim().toLowerCase() === cleanParamName.toLowerCase()
             );
 
             const formattedParam = {
-                name: cleanName,
+                name: cleanParamName,
                 unit: String(p.unit || "").trim(),
                 minRef: String(p.minRef || "").trim(),
                 maxRef: String(p.maxRef || "").trim(),
@@ -3520,6 +3843,7 @@ const addCustomParameterToLabTest = async (req, res) => {
             message: `Custom parameters saved for '${labTest.testName}'.`,
             data: {
                 labTestId: labTest._id,
+                masterTestId: labTest.masterTestId,
                 testName: labTest.testName,
                 customParameters: labTest.customParameters
             }
@@ -3528,7 +3852,7 @@ const addCustomParameterToLabTest = async (req, res) => {
         console.error("addCustomParameterToLabTest Error:", error);
         return res.status(500).json({ success: false, message: error.message });
     }
-};
+};;
 
 module.exports = { 
     getLabStats, 
