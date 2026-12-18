@@ -64,20 +64,20 @@ router.patch('/update-progress/:orderId', protect(['provider', 'clinic-lab']), u
 router.patch('/report-ready/:orderId', protect(['lab', 'clinic-lab']), markReportReady);
  
 // Upload report PDF
-router.post('/upload-report/:orderId', protect('provider'), labDocUploads, uploadReport);
+router.post('/upload-report/:orderId', protect(['lab', 'clinic-lab']), labDocUploads, uploadReport);
 
 // 🚨 NEW REAL-TIME SMART REPORT HANDSHAKE ENDPOINTS
-router.get('/report-templates', protect(['provider', 'clinic-lab']), getReportTemplates);
-router.get('/report-templates/dropdown', protect(['provider', 'clinic-lab']), getReportTemplatesDropdown); // Dropdown List API
-router.get('/report-templates/booking/:orderId', protect(['provider', 'clinic-lab']), getReportTemplatesForBooking); // Smart Auto-Resolver API
+router.get('/report-templates', protect(['lab', 'clinic-lab']), getReportTemplates);
+router.get('/report-templates/dropdown', protect(['lab', 'clinic-lab']), getReportTemplatesDropdown); // Dropdown List API
+router.get('/report-templates/booking/:orderId', protect(['lab', 'clinic-lab']), getReportTemplatesForBooking); // Smart Auto-Resolver API
 
-router.post('/save-draft/:orderId', protect(['provider', 'clinic-lab']), saveDraftResults); // Save Draft API
-router.get('/get-draft/:orderId', protect(['provider', 'clinic-lab']), getDraftResults); // Get Draft API
+router.post('/save-draft/:orderId', protect(['lab', 'clinic-lab']), saveDraftResults); // Save Draft API
+router.get('/get-draft/:orderId', protect(['lab', 'clinic-lab']), getDraftResults); // Get Draft API
 
-router.get('/get-report-data/:orderId', protect(['provider', 'clinic-lab']), getReportData);
-router.post('/upload-client-pdf/:orderId', protect(['provider', 'clinic-lab']), labReportUpload, uploadClientGeneratedPDF); // 👈 Replaced userReportUploads with labReportUpload
+router.get('/get-report-data/:orderId', protect(['lab', 'clinic-lab']), getReportData);
+router.post('/upload-client-pdf/:orderId', protect(['lab', 'clinic-lab']), labReportUpload, uploadClientGeneratedPDF); // 👈 Replaced userReportUploads with labReportUpload
 
-router.get('/order-history', protect('provider'), getLabOrderHistory);
+router.get('/order-history', protect(['lab', 'clinic-lab']), getLabOrderHistory);
 
 // AI prescriptioin Flow
 router.get(
