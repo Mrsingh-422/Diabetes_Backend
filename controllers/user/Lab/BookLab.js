@@ -1,3 +1,4 @@
+// controlers/user/Lab/BookLab.js
 const Lab = require('../../../models/Lab');
 const LabTest = require('../../../models/LabTest');
 const LabPackage = require('../../../models/LabPackage');
@@ -6287,6 +6288,502 @@ const searchAllTestsAndPackages = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+// =========================================================================
+// 1. USER: GET ALL LAB TESTS (Lab Inventory Tests First, Remaining Tests After)
+// @route   GET /user/labs/all-tests
+// @access  Private (User - protect('user'))
+// =========================================================================
+const getAllUserLabTests = async (req, res) => {
+    try {
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.max(1, parseInt(req.query.limit, 10) || 20);
+        const skip = (page - 1) * limit;
+
+        const { search, mainCategory, category, gender, labId } = req.query;
+
+        const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+
+        const matchQuery = { isActive: true };
+
+        if (mainCategory && String(mainCategory).trim() !== '') {
+            matchQuery.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+        }
+        if (category && String(category).trim() !== '') {
+            matchQuery.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+        }
+        if (gender && String(gender).trim() !== '') {
+            matchQuery.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+        }
+        if (search && String(search).trim() !== '') {
+            const searchRx = new RegExp(escapeRegex(search), 'i');
+            matchQuery.$or = [
+                { testName: searchRx },
+                { testCode: searchRx },
+                { category: searchRx },
+                { mainCategory: searchRx },
+                { parameters: searchRx }
+            ];
+        }
+
+        const isValidLabId = labId && mongoose.isValidObjectId(String(labId).trim());
+        const targetLabObjId = isValidLabId ? new mongoose.Types.ObjectId(String(labId).trim()) : null;
+
+        const result = await MasterLabTest.aggregate([
+            { $match: matchQuery },
+
+            // Lookup active LabTest entries from Approved & Active Labs
+            {
+                $lookup: {
+                    from: 'labtests',
+                    let: { mTestId: '$_id' },
+                    pipeline: [
+                        {
+                            $match: {
+                                $expr: { $eq: ['$masterTestId', '$$mTestId'] },
+                                isActive: true
+                            }
+                        },
+                        {
+                            $lookup: {
+                                from: 'labs',
+                                localField: 'labId',
+                                foreignField: '_id',
+                                as: 'labInfo'
+                            }
+                        },
+                        { $unwind: '$labInfo' },
+                        {
+                            $match: {
+                                'labInfo.isActive': true,
+                                'labInfo.profileStatus': 'Approved'
+                            }
+                        },
+                        {
+                            $project: {
+                                _id: 0,
+                                labTestId: '$_id',
+                                labId: '$labInfo._id',
+                                labName: '$labInfo.name',
+                                city: '$labInfo.city',
+                                profileImage: '$labInfo.profileImage',
+                                amount: '$amount',
+                                discountPercent: '$discountPercent',
+                                discountPrice: { $ifNull: ['$discountPrice', '$amount'] },
+                                reportTime: '$reportTime',
+                                testType: '$testType',
+                                precaution: '$precaution'
+                            }
+                        },
+                        { $sort: { discountPrice: 1 } }
+                    ],
+                    as: 'vendorList'
+                }
+            },
+
+            {
+                $addFields: {
+                    vendorCount: { $size: '$vendorList' },
+                    hasVendor: {
+                        $cond: [{ $gt: [{ $size: '$vendorList' }, 0] }, 1, 0]
+                    },
+                    inLabInventory: {
+                        $gt: [{ $size: '$vendorList' }, 0]
+                    },
+                    minPrice: {
+                        $cond: [
+                            { $gt: [{ $size: '$vendorList' }, 0] },
+                            { $min: '$vendorList.discountPrice' },
+                            { $ifNull: ['$standardMRP', 0] }
+                        ]
+                    },
+                    isSpecificVendorTest: isValidLabId
+                        ? {
+                            $cond: [
+                                { $in: [targetLabObjId, '$vendorList.labId'] },
+                                1,
+                                0
+                            ]
+                        }
+                        : { $literal: 0 }
+                }
+            },
+
+            // Priority Sort: Specific Lab (if passed) -> In Lab Inventory First -> Most Labs -> Alphabetical
+            {
+                $sort: {
+                    isSpecificVendorTest: -1,
+                    hasVendor: -1,
+                    vendorCount: -1,
+                    testName: 1
+                }
+            },
+
+            {
+                $project: {
+                    _id: 1,
+                    masterTestId: '$_id',
+                    testName: 1,
+                    testCode: 1,
+                    mainCategory: 1,
+                    category: 1,
+                    sampleType: 1,
+                    gender: 1,
+                    parameters: 1,
+                    pretestPreparation: 1,
+                    standardMRP: 1,
+                    minPrice: 1,
+                    inLabInventory: 1,
+                    vendorCount: 1,
+                    labs: '$vendorList'
+                }
+            },
+
+            {
+                $facet: {
+                    metadata: [
+                        {
+                            $group: {
+                                _id: null,
+                                total: { $sum: 1 },
+                                inventoryTestsCount: {
+                                    $sum: { $cond: ['$inLabInventory', 1, 0] }
+                                },
+                                otherTestsCount: {
+                                    $sum: { $cond: ['$inLabInventory', 0, 1] }
+                                }
+                            }
+                        }
+                    ],
+                    data: [{ $skip: skip }, { $limit: limit }]
+                }
+            }
+        ]);
+
+        const meta = result[0]?.metadata?.[0] || {
+            total: 0,
+            inventoryTestsCount: 0,
+            otherTestsCount: 0
+        };
+        const items = result[0]?.data || [];
+
+        return res.status(200).json({
+            success: true,
+            total: meta.total,
+            inventoryTestsCount: meta.inventoryTestsCount,
+            otherTestsCount: meta.otherTestsCount,
+            count: items.length,
+            currentPage: page,
+            totalPages: Math.ceil(meta.total / limit) || 1,
+            data: items
+        });
+    } catch (error) {
+        console.error('getAllUserLabTests Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 2. USER: GET ALL LAB PACKAGES (Lab Inventory Packages First, Remaining Packages After)
+// @route   GET /user/labs/all-packages
+// @access  Private (User - protect('user'))
+// =========================================================================
+const getAllUserLabPackages = async (req, res) => {
+    try {
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.max(1, parseInt(req.query.limit, 10) || 20);
+        const skip = (page - 1) * limit;
+
+        const { search, mainCategory, category, gender, labId } = req.query;
+
+        const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+        const isValidLabId = labId && mongoose.isValidObjectId(String(labId).trim());
+        const targetLabObjId = isValidLabId ? new mongoose.Types.ObjectId(String(labId).trim()) : null;
+
+        // 1. Master Packages Filter
+        const masterMatch = { isActive: true };
+        if (mainCategory && String(mainCategory).trim() !== '') {
+            masterMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+        }
+        if (category && String(category).trim() !== '') {
+            masterMatch.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+        }
+        if (gender && String(gender).trim() !== '') {
+            masterMatch.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+        }
+
+        const masterPipeline = [
+            { $match: masterMatch },
+            {
+                $lookup: {
+                    from: 'masterlabtests',
+                    localField: 'tests',
+                    foreignField: '_id',
+                    as: 'testsData',
+                    pipeline: [{ $project: { _id: 0, testName: 1 } }]
+                }
+            }
+        ];
+
+        if (search && String(search).trim() !== '') {
+            const searchRx = new RegExp(escapeRegex(search), 'i');
+            masterPipeline.push({
+                $match: {
+                    $or: [
+                        { packageName: searchRx },
+                        { category: searchRx },
+                        { mainCategory: searchRx },
+                        { shortDescription: searchRx },
+                        { tags: searchRx },
+                        { 'testsData.testName': searchRx }
+                    ]
+                }
+            });
+        }
+
+        masterPipeline.push(
+            {
+                $lookup: {
+                    from: 'labpackages',
+                    let: { mPkgId: '$_id' },
+                    pipeline: [
+                        {
+                            $match: {
+                                $expr: { $eq: ['$masterPackageId', '$$mPkgId'] },
+                                isActive: true
+                            }
+                        },
+                        {
+                            $lookup: {
+                                from: 'labs',
+                                localField: 'labId',
+                                foreignField: '_id',
+                                as: 'labInfo'
+                            }
+                        },
+                        { $unwind: '$labInfo' },
+                        {
+                            $match: {
+                                'labInfo.isActive': true,
+                                'labInfo.profileStatus': 'Approved'
+                            }
+                        },
+                        {
+                            $project: {
+                                _id: 0,
+                                labPackageId: '$_id',
+                                labId: '$labInfo._id',
+                                labName: '$labInfo.name',
+                                city: '$labInfo.city',
+                                profileImage: '$labInfo.profileImage',
+                                mrp: '$mrp',
+                                discountPercent: '$discountPercent',
+                                offerPrice: { $ifNull: ['$offerPrice', '$mrp'] },
+                                reportTime: '$reportTime'
+                            }
+                        },
+                        { $sort: { offerPrice: 1 } }
+                    ],
+                    as: 'vendorList'
+                }
+            },
+            {
+                $project: {
+                    _id: 1,
+                    packageId: '$_id',
+                    masterPackageId: '$_id',
+                    packageName: 1,
+                    shortDescription: { $ifNull: ['$shortDescription', ''] },
+                    mainCategory: { $ifNull: ['$mainCategory', 'Pathology'] },
+                    category: { $ifNull: ['$category', ''] },
+                    sampleTypes: { $ifNull: ['$sampleTypes', []] },
+                    reportTime: { $ifNull: ['$reportTime', '24 Hours'] },
+                    isFastingRequired: { $ifNull: ['$isFastingRequired', false] },
+                    gender: { $ifNull: ['$gender', 'Both'] },
+                    ageGroup: { $ifNull: ['$ageGroup', 'All'] },
+                    packageImage: { $ifNull: ['$packageImage', null] },
+                    standardMRP: { $ifNull: ['$standardMRP', 0] },
+                    testCount: { $size: { $ifNull: ['$tests', []] } },
+                    testNames: '$testsData.testName',
+                    isCustom: { $literal: false },
+                    vendorCount: { $size: '$vendorList' },
+                    hasVendor: {
+                        $cond: [{ $gt: [{ $size: '$vendorList' }, 0] }, 1, 0]
+                    },
+                    inLabInventory: {
+                        $gt: [{ $size: '$vendorList' }, 0]
+                    },
+                    minPrice: {
+                        $cond: [
+                            { $gt: [{ $size: '$vendorList' }, 0] },
+                            { $min: '$vendorList.offerPrice' },
+                            { $ifNull: ['$standardMRP', 0] }
+                        ]
+                    },
+                    isSpecificVendorPackage: isValidLabId
+                        ? {
+                            $cond: [
+                                { $in: [targetLabObjId, '$vendorList.labId'] },
+                                1,
+                                0
+                            ]
+                        }
+                        : { $literal: 0 },
+                    labs: '$vendorList'
+                }
+            }
+        );
+
+        // 2. Custom Lab Packages Filter (Created directly by Labs in LabPackage with masterPackageId: null)
+        const customMatch = {
+            isActive: true,
+            $or: [{ isCustom: true }, { masterPackageId: null }]
+        };
+        if (mainCategory && String(mainCategory).trim() !== '') {
+            customMatch.mainCategory = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+        }
+        if (category && String(category).trim() !== '') {
+            customMatch.category = new RegExp(`^${escapeRegex(category)}$`, 'i');
+        }
+        if (gender && String(gender).trim() !== '') {
+            customMatch.gender = { $in: [new RegExp(`^${escapeRegex(gender)}$`, 'i'), 'Both'] };
+        }
+
+        const customPipeline = [
+            { $match: customMatch },
+            {
+                $lookup: {
+                    from: 'labs',
+                    localField: 'labId',
+                    foreignField: '_id',
+                    as: 'labInfo'
+                }
+            },
+            { $unwind: '$labInfo' },
+            {
+                $match: {
+                    'labInfo.isActive': true,
+                    'labInfo.profileStatus': 'Approved'
+                }
+            },
+            {
+                $lookup: {
+                    from: 'masterlabtests',
+                    localField: 'tests',
+                    foreignField: '_id',
+                    as: 'testsData',
+                    pipeline: [{ $project: { _id: 0, testName: 1 } }]
+                }
+            }
+        ];
+
+        if (search && String(search).trim() !== '') {
+            const searchRx = new RegExp(escapeRegex(search), 'i');
+            customPipeline.push({
+                $match: {
+                    $or: [
+                        { packageName: searchRx },
+                        { category: searchRx },
+                        { mainCategory: searchRx },
+                        { shortDescription: searchRx },
+                        { description: searchRx },
+                        { tags: searchRx },
+                        { 'testsData.testName': searchRx }
+                    ]
+                }
+            });
+        }
+
+        customPipeline.push({
+            $project: {
+                _id: 1,
+                packageId: '$_id',
+                masterPackageId: { $literal: null },
+                packageName: 1,
+                shortDescription: { $ifNull: ['$shortDescription', { $ifNull: ['$description', ''] }] },
+                mainCategory: { $ifNull: ['$mainCategory', 'Pathology'] },
+                category: { $ifNull: ['$category', ''] },
+                sampleTypes: { $ifNull: ['$sampleTypes', { $ifNull: ['$sampleType', []] }] },
+                reportTime: { $ifNull: ['$reportTime', '24 Hours'] },
+                isFastingRequired: { $ifNull: ['$isFastingRequired', false] },
+                gender: { $ifNull: ['$gender', 'Both'] },
+                ageGroup: { $ifNull: ['$ageGroup', 'All'] },
+                packageImage: { $ifNull: ['$packageImage', null] },
+                standardMRP: { $ifNull: ['$mrp', 0] },
+                testCount: { $size: { $ifNull: ['$tests', []] } },
+                testNames: '$testsData.testName',
+                isCustom: { $literal: true },
+                vendorCount: { $literal: 1 },
+                hasVendor: { $literal: 1 },
+                inLabInventory: { $literal: true },
+                minPrice: { $ifNull: ['$offerPrice', '$mrp'] },
+                isSpecificVendorPackage: isValidLabId
+                    ? {
+                        $cond: [
+                            { $eq: ['$labInfo._id', targetLabObjId] },
+                            1,
+                            0
+                        ]
+                    }
+                    : { $literal: 0 },
+                labs: [
+                    {
+                        labPackageId: '$_id',
+                        labId: '$labInfo._id',
+                        labName: '$labInfo.name',
+                        city: '$labInfo.city',
+                        profileImage: '$labInfo.profileImage',
+                        mrp: '$mrp',
+                        discountPercent: '$discountPercent',
+                        offerPrice: { $ifNull: ['$offerPrice', '$mrp'] },
+                        reportTime: '$reportTime'
+                    }
+                ]
+            }
+        });
+
+        const [masterPackages, customPackages] = await Promise.all([
+            MasterLabPackage.aggregate(masterPipeline),
+            LabPackage.aggregate(customPipeline)
+        ]);
+
+        // Merge & Sort: Specific Lab -> In Lab Inventory First -> Most Labs -> Alphabetical
+        const combined = [...masterPackages, ...customPackages];
+        combined.sort((a, b) => {
+            if ((b.isSpecificVendorPackage || 0) !== (a.isSpecificVendorPackage || 0)) {
+                return (b.isSpecificVendorPackage || 0) - (a.isSpecificVendorPackage || 0);
+            }
+            if ((b.hasVendor || 0) !== (a.hasVendor || 0)) {
+                return (b.hasVendor || 0) - (a.hasVendor || 0);
+            }
+            if ((b.vendorCount || 0) !== (a.vendorCount || 0)) {
+                return (b.vendorCount || 0) - (a.vendorCount || 0);
+            }
+            return String(a.packageName || '').localeCompare(String(b.packageName || ''));
+        });
+
+        const total = combined.length;
+        const inventoryPackagesCount = combined.filter(p => p.inLabInventory).length;
+        const otherPackagesCount = total - inventoryPackagesCount;
+
+        // Clean internal sort keys before returning
+        const paginatedData = combined.slice(skip, skip + limit).map(({ hasVendor, isSpecificVendorPackage, ...rest }) => rest);
+
+        return res.status(200).json({
+            success: true,
+            total,
+            inventoryPackagesCount,
+            otherPackagesCount,
+            count: paginatedData.length,
+            currentPage: page,
+            totalPages: Math.ceil(total / limit) || 1,
+            data: paginatedData
+        });
+    } catch (error) {
+        console.error('getAllUserLabPackages Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
 module.exports = { 
         getStandardCatalogTests,searchStandardTests, getStandardPackages, searchStandardPackages,getFemaleStandardPackages,getFemaleStandardTests,getSearchSuggestions,getLabSuggestions,
     getLabs, getLabDetails,getLabInventoryTests,searchLabInventoryTests,getLabInventoryPackages,searchLabInventoryPackages,
@@ -6309,5 +6806,6 @@ module.exports = {
     payAndConfirmLabRequest,
     verifyLabPrescriptionPayment,
     retryLabPayment,getAllCategories,getTestsByCategory,getBodyPartsList,getTestsByBodyPart,
-       getMainCategories, getTestsByMainCategory ,searchAllTestsAndPackages
+       getMainCategories, getTestsByMainCategory ,searchAllTestsAndPackages,
+    getAllUserLabTests,getAllUserLabPackages
 };
