@@ -41,8 +41,8 @@ const {
 router.post('/test-suggestions', getTestSuggestions);
 router.get('/search-all', searchAllTestsAndPackages);
 // All Lab Tests & All Lab Packages (Protected with User Middleware, Lab Inventory First)
-router.get('/all-tests', protect('user'), getAllUserLabTests);
-router.get('/all-packages', protect('user'), getAllUserLabPackages);
+router.get('/all-tests',  getAllUserLabTests);
+router.get('/all-packages', getAllUserLabPackages);
 
 
 
