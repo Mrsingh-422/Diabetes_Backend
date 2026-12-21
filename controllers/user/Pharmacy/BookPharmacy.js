@@ -5657,6 +5657,7 @@ const downloadUserOrderInvoice = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
 module.exports = {
     scanPrescription, getMedicineSuggestions,
     // getMedicineFullDetails,
@@ -5671,5 +5672,5 @@ module.exports = {
     cancelReturnRequestByCustomer,
     retryPharmacyPayment,
     getUserOrderInvoice,
-    downloadUserOrderInvoice,getDetailAndItsMedicines
+    downloadUserOrderInvoice,getDetailAndItsMedicines,
 };

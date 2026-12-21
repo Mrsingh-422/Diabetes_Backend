@@ -17,7 +17,7 @@ requestPharmacyOrderReturn,cancelReturnRequestByCustomer,
 retryPharmacyPayment,
 getUserOrderInvoice,
 downloadUserOrderInvoice,
-getDetailAndItsMedicines
+getDetailAndItsMedicines,
 } = require('../../../controllers/user/Pharmacy/BookPharmacy');
 
 // Base URL: /user/pharmacy
