@@ -30,7 +30,7 @@ const {
     getAllCategories,getTestsByCategory,
     getBodyPartsList,getTestsByBodyPart,
     getMainCategories, getTestsByMainCategory,searchAllTestsAndPackages ,
-        getAllUserLabTests, getAllUserLabPackages
+        getAllUserLabTests, getAllUserLabPackages,getPublicNearbyLabs,getPublicLabFullDetails
 
     
 } = require('../../../controllers/user/Lab/BookLab');
@@ -43,7 +43,8 @@ router.get('/search-all', searchAllTestsAndPackages);
 // All Lab Tests & All Lab Packages (Protected with User Middleware, Lab Inventory First)
 router.get('/all-tests',  getAllUserLabTests);
 router.get('/all-packages', getAllUserLabPackages);
-
+router.post('/nearby', getPublicNearbyLabs);
+router.get('/public-details/:id', getPublicLabFullDetails);
 
 
 router.get('/standard-tests', getStandardCatalogTests);

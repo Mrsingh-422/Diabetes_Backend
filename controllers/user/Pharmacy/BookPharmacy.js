@@ -1059,6 +1059,272 @@ const getPharmacyDetails = async (req, res) => {
     }
 };
 
+// =========================================================================
+// 4B. GET PHARMACY DETAILS + ALL ITS INVENTORY MEDICINES
+// Endpoint: GET /user/pharmacy/details-with-medicines/:id
+// Optional Query: ?search=dolo&category=Fever&onlyOtc=true&lat=28.61&lng=77.20&page=1&limit=20
+// =========================================================================
+const getDetailAndItsMedicines = async (req, res) => {
+    try {
+        const pharmacyId = req.params.id || req.params.pharmacyId;
+        const { search, category, onlyOtc, lat, lng, includeOutOfStock } = req.query;
+
+        if (!mongoose.Types.ObjectId.isValid(pharmacyId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid Pharmacy ID format."
+            });
+        }
+
+        const pharmacyObjId = new mongoose.Types.ObjectId(pharmacyId);
+        const today = new Date();
+
+        const cleanAssetPath = (filePath) => {
+            if (!filePath || typeof filePath !== 'string') return null;
+            if (filePath.startsWith('http://') || filePath.startsWith('https://')) return filePath;
+            let clean = filePath.replace(/\\/g, '/').replace(/^public\//, '');
+            if (!clean.startsWith('/')) clean = '/' + clean;
+            return clean;
+        };
+
+        // 1. Fetch Pharmacy Details, Reviews, Combo Offers, Delivery Charges & Return Policy in parallel
+        const [
+            pharmacy,
+            reviewStats,
+            recentReviews,
+            activeCombos,
+            deliveryConfig,
+            returnConfig,
+            isCodAvailable
+        ] = await Promise.all([
+            Pharmacy.findById(pharmacyObjId)
+                .select('-password -token -bankDetails -__v')
+                .lean(),
+            Review.aggregate([
+                { $match: { targetId: pharmacyObjId, targetType: 'Pharmacy' } },
+                { $group: { _id: null, averageRating: { $avg: '$rating' }, totalReviews: { $sum: 1 } } }
+            ]),
+            Review.find({ targetId: pharmacyObjId, targetType: 'Pharmacy' })
+                .select('userName rating comment createdAt')
+                .sort({ createdAt: -1 })
+                .limit(3)
+                .lean(),
+            PharmacyComboOffer.find({
+                pharmacyId: pharmacyObjId,
+                isActive: true,
+                startDate: { $lte: today },
+                expiryDate: { $gte: today }
+            }).lean(),
+            DeliveryCharge.findOne({ vendorId: pharmacyObjId }).lean(),
+            PharmacyReturnConfig.findOne({ vendorType: 'Pharmacy' }).lean(),
+            isCodEnabled('Pharmacy', req.user?.id || null)
+        ]);
+
+        if (!pharmacy || pharmacy.isActive === false || pharmacy.profileStatus === 'Rejected') {
+            return res.status(404).json({
+                success: false,
+                message: "Pharmacy profile is inactive or not found."
+            });
+        }
+
+        // Distance Calculation (if lat & lng provided in query)
+        let distance = null;
+        if (lat && lng && pharmacy.location?.lat && pharmacy.location?.lng) {
+            const dist = await getDistance(
+                parseFloat(lat),
+                parseFloat(lng),
+                parseFloat(pharmacy.location.lat),
+                parseFloat(pharmacy.location.lng)
+            );
+            distance = dist !== null ? dist.toFixed(1) : null;
+        }
+
+        const averageRating = reviewStats.length > 0
+            ? Number(reviewStats[0].averageRating.toFixed(1))
+            : 4.8;
+        const totalReviewsCount = reviewStats.length > 0
+            ? reviewStats[0].totalReviews
+            : 0;
+
+        const gallery = (pharmacy.documents?.pharmacyImages || []).map(cleanAssetPath).filter(Boolean);
+        const adminWindowDays = Number(returnConfig?.returnWindowDays || 3);
+
+        // Map active BOGO combo offers by medicineId
+        const comboMap = new Map();
+        activeCombos.forEach((offer) => {
+            if (offer.medicineId) {
+                comboMap.set(String(offer.medicineId), {
+                    offerId: offer._id,
+                    campaignDisplayName: offer.campaignDisplayName,
+                    buyQty: offer.buyQty,
+                    getFreeQty: offer.getFreeQty,
+                    images: (offer.images || []).map(cleanAssetPath).filter(Boolean)
+                });
+            }
+        });
+
+        // 2. Fetch All Inventory Items for this Pharmacy
+        const invFilter = { pharmacyId: pharmacyObjId };
+        if (includeOutOfStock !== 'true') {
+            invFilter.is_available = true;
+            invFilter.stock_quantity = { $gt: 0 };
+        }
+
+        const inventoryRows = await MedicineInventory.find(invFilter)
+            .populate({
+                path: 'medicineId',
+                select: 'name manufacturers salt_composition packaging mrp best_price discont_percent prescription_required image_url bread_crumb primary_use description'
+            })
+            .sort({ vendor_price: 1, expiry_date: 1 })
+            .lean();
+
+        // 3. Deduplicate multi-batch items per medicineId (picks cheapest active FEFO batch & sums total stock)
+        const medicineMap = new Map();
+
+        for (const row of inventoryRows) {
+            const med = row.medicineId;
+            if (!med) continue;
+
+            const medIdStr = String(med._id);
+
+            // Optional Filters: search, category, onlyOtc
+            if (search && search.trim() !== '') {
+                const regex = new RegExp(escapeRegex(search.trim()), 'i');
+                const matched =
+                    regex.test(med.name || '') ||
+                    regex.test(med.salt_composition || '') ||
+                    regex.test(med.manufacturers || '') ||
+                    regex.test(med.primary_use || '');
+                if (!matched) continue;
+            }
+
+            if (category && category.trim() !== '' && category.trim().toLowerCase() !== 'all') {
+                const catRegex = new RegExp(escapeRegex(category.trim()), 'i');
+                if (!catRegex.test(med.bread_crumb || '')) continue;
+            }
+
+            if (onlyOtc === 'true') {
+                const isOtc = /^(no|false)$/i.test(String(med.prescription_required || 'No').trim());
+                if (!isOtc) continue;
+            }
+
+            if (medicineMap.has(medIdStr)) {
+                const existing = medicineMap.get(medIdStr);
+                existing.stock += Number(row.stock_quantity || 0);
+                existing.stock_quantity = existing.stock;
+                existing.batchesCount += 1;
+                continue;
+            }
+
+            const vendorPrice = Number(row.vendor_price || 0);
+            const batchMrp = Number(row.mrp || med.mrp || vendorPrice || 0);
+            const discountPercentage = batchMrp > vendorPrice && batchMrp > 0
+                ? Math.round(((batchMrp - vendorPrice) / batchMrp) * 100)
+                : 0;
+
+            const images = Array.isArray(med.image_url)
+                ? med.image_url
+                : (med.image_url ? [med.image_url] : []);
+
+            const isReturnAllowed = Boolean(row.isReturnAllowed);
+            const isReplacementAllowed = Boolean(row.isReplacementAllowed);
+            const stockQty = Number(row.stock_quantity || 0);
+
+            medicineMap.set(medIdStr, {
+                inventoryId: row._id,
+                medicineId: med._id,
+                name: med.name || "Medicine",
+                manufacturers: med.manufacturers || "Standard Pharma",
+                salt: med.salt_composition || "",
+                salt_composition: med.salt_composition || "",
+                packaging: med.packaging || "10 tablets in 1 strip",
+                bread_crumb: med.bread_crumb || "",
+                primary_use: med.primary_use || "",
+                description: med.description || "",
+                image: images.length > 0 ? images[0] : null,
+                images,
+                mrp: batchMrp,
+                vendorPrice,
+                best_price: vendorPrice.toString(),
+                discountPercentage,
+                discont_percent: `${discountPercentage}%`,
+                stock: stockQty,
+                stock_quantity: stockQty,
+                batchesCount: 1,
+                batch_number: row.batch_number || null,
+                hsn_number: row.hsn_number || null,
+                manufacturing_date: row.manufacturing_date || null,
+                expiry_date: row.expiry_date || null,
+                mfg_formatted: row.manufacturing_date ? moment(row.manufacturing_date).format('MM/YYYY') : "N/A",
+                exp_formatted: row.expiry_date ? moment(row.expiry_date).format('MM/YYYY') : "N/A",
+                prescriptionRequired: med.prescription_required || "No",
+                isRxRequired: /^(yes|true)$/i.test(String(med.prescription_required || '').trim()),
+                isAvailable: Boolean(row.is_available && stockQty > 0),
+                isReturnAllowed,
+                isReplacementAllowed,
+                returnWindowDays: adminWindowDays,
+                returnPolicyText: isReturnAllowed
+                    ? `${adminWindowDays} Days Return/Replacement Available`
+                    : "Non-Returnable Product",
+                comboOffer: comboMap.get(medIdStr) || null
+            });
+        }
+
+        const allMedicines = Array.from(medicineMap.values());
+        const totalMedicines = allMedicines.length;
+
+        // Optional pagination (if ?page or ?limit provided, else return ALL medicines)
+        let medicinesData = allMedicines;
+        let pagination = null;
+
+        if (req.query.page !== undefined || req.query.limit !== undefined) {
+            const page = Math.max(1, parseInt(req.query.page) || 1);
+            const limit = Math.max(1, parseInt(req.query.limit) || 20);
+            const skip = (page - 1) * limit;
+            medicinesData = allMedicines.slice(skip, skip + limit);
+            pagination = {
+                totalItems: totalMedicines,
+                currentPage: page,
+                limit,
+                totalPages: Math.ceil(totalMedicines / limit) || 1
+            };
+        }
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                pharmacyDetails: {
+                    ...pharmacy,
+                    profileImage: cleanAssetPath(pharmacy.profileImage),
+                    rating: averageRating,
+                    totalReviews: totalReviewsCount,
+                    distance: distance || "N/A",
+                    openStatus: pharmacy.is24x7 ? "Open 24/7" : "Open Now",
+                    isOnline: pharmacy.isOnline ?? true,
+                    isCodAvailable,
+                    gallery,
+                    recentReviews,
+                    deliveryCharges: deliveryConfig || {
+                        fixedPrice: 40,
+                        fastDeliveryExtra: 29,
+                        freeDeliveryThreshold: 500,
+                        isRapidAvailable: true
+                    }
+                },
+                totalMedicines,
+                ...(pagination ? { pagination } : {}),
+                medicines: medicinesData
+            }
+        });
+
+    } catch (error) {
+        console.error("getDetailAndItsMedicines Error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
 
 const getTrendingMedicinesNearUser = async (req, res) => {
     try {
@@ -5405,5 +5671,5 @@ module.exports = {
     cancelReturnRequestByCustomer,
     retryPharmacyPayment,
     getUserOrderInvoice,
-    downloadUserOrderInvoice
+    downloadUserOrderInvoice,getDetailAndItsMedicines
 };

@@ -16,7 +16,8 @@ getSimilarInStockMedicines,
 requestPharmacyOrderReturn,cancelReturnRequestByCustomer,
 retryPharmacyPayment,
 getUserOrderInvoice,
-downloadUserOrderInvoice
+downloadUserOrderInvoice,
+getDetailAndItsMedicines
 } = require('../../../controllers/user/Pharmacy/BookPharmacy');
 
 // Base URL: /user/pharmacy
@@ -44,6 +45,7 @@ router.get('/pharmacy-suggestions', getPharmacyNameSuggestions);
 
 router.post('/list', getPharmacies); // Search & Filter
 router.get('/details/:id', getPharmacyDetails); // Profile Detail
+router.get('/details-with-medicines/:id', getDetailAndItsMedicines);
 
 
 

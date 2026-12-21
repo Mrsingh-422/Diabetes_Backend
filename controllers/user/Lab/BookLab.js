@@ -18,7 +18,7 @@ const Cart = require('../../../models/Cart'); // Import check karein
 const User = require('../../../models/User');
 const moment = require('moment');
 const { generateTimeSlots } = require('../../../utils/timeSlotHelper');
-const { getDistance } = require('../../../utils/helpers');
+const { getDistance,calculateHaversine } = require('../../../utils/helpers');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const countries = require('../../../data/countries.json');
@@ -41,7 +41,6 @@ const Pharmacy = require('../../../models/Pharmacy');
 const Ambulance = require('../../../models/Ambulance');
 const Driver = require('../../../models/Driver');
 // end rating
-
 const { sendPushNotification,notifyAdminsAndVendor } = require('../../../utils/notification'); // For Notifications
 
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay'); // 👈 Razorpay Helpers Imported
@@ -796,168 +795,165 @@ const getLabSuggestions = async (req, res) => {
 
 // POST /user/labs/list
 const getLabs = async (req, res) => {
-    try {
-        let { lat, lng, search, city, state, country } = req.body;
+try {
+let { lat, lng, search, city, state, country } = req.body;
+const filterLat = lat || DEFAULT_LAT;
+    const filterLng = lng || DEFAULT_LNG;
 
-        const filterLat = lat || DEFAULT_LAT;
-        const filterLng = lng || DEFAULT_LNG;
+    // Strictly filters: Only APPROVED and ACTIVE labs (isActive must be true, offline ones included)
+    let query = { profileStatus: 'Approved', isActive: true };
 
-        // Strictly filters: Only APPROVED and ACTIVE labs (isActive must be true, offline ones included)
-        let query = { profileStatus: 'Approved', isActive: true };
+    if (city) query.city = new RegExp(`^${city}$`, 'i');
+    if (state) query.state = new RegExp(`^${state}$`, 'i');
+    if (country) query.country = new RegExp(`^${country}$`, 'i');
 
-        if (city) query.city = new RegExp(`^${city}$`, 'i');
-        if (state) query.state = new RegExp(`^${state}$`, 'i');
-        if (country) query.country = new RegExp(`^${country}$`, 'i');
-
-        if (search) {
-            const searchRegex = new RegExp(search, 'i');
-            if (city) {
-                query.name = searchRegex;
-            } else {
-                query.$or = [
-                    { name: searchRegex },
-                    { city: searchRegex },
-                    { state: searchRegex }
-                ];
-            }
+    if (search) {
+        const searchRegex = new RegExp(search, 'i');
+        if (city) {
+            query.name = searchRegex;
+        } else {
+            query.$or = [
+                { name: searchRegex },
+                { city: searchRegex },
+                { state: searchRegex }
+            ];
         }
-
-        // Projecting 'isOnline' along with other fields
-        const labs = await Lab.find(query).select('name profileImage city state country address rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable location is24x7 isInsuranceAccepted acceptedInsurances labImages isOnline').lean();
-
-        let finalLabs = [];
-        const limitConfig = await VendorKMLimit.findOne({ vendorType: 'Lab', isActive: true });
-        const maxRadius = limitConfig ? limitConfig.kmLimit : 100;
-
-        for (let lab of labs) {
-            let distance = null;
-
-            if (lab.location?.lat) {
-                distance = await getDistance(filterLat, filterLng, lab.location.lat, lab.location.lng);
-            }
-            
-            const isBroadSearch = !!(city || search);
-
-            if (isBroadSearch || distance <= maxRadius) {
-                const [minTest, minPackage] = await Promise.all([
-                    LabTest.findOne({ labId: lab._id, isActive: true }).sort({ discountPrice: 1 }).select('discountPrice'),
-                    LabPackage.findOne({ labId: lab._id, isActive: true }).sort({ offerPrice: 1 }).select('offerPrice')
-                ]);
-
-                const startingPrice = Math.min(minTest?.discountPrice || Infinity, minPackage?.offerPrice || Infinity);
-
-                finalLabs.push({
-                    ...lab,
-                    distance: distance ? distance.toFixed(1) : "N/A",
-                    startingPrice: startingPrice === Infinity ? 0 : startingPrice
-                });
-            }
-        }
-
-        finalLabs.sort((a, b) => {
-            if (a.distance === "N/A") return 1;
-            if (b.distance === "N/A") return -1;
-            return parseFloat(a.distance) - parseFloat(b.distance);
-        });
-
-        res.json({ 
-            success: true, 
-            count: finalLabs.length, 
-            locationApplied: (!lat || !lng) ? "Delhi (Default Base)" : "User GPS Base",
-            isGlobalSearch: !!(city || search),
-            data: finalLabs 
-        });
-
-    } catch (error) { 
-        res.status(500).json({ message: error.message }); 
     }
+
+    // Projecting 'isOnline' along with other fields
+    const labs = await Lab.find(query).select('name profileImage city state country address rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable location is24x7 isInsuranceAccepted acceptedInsurances labImages isOnline').lean();
+
+    let finalLabs = [];
+    const limitConfig = await VendorKMLimit.findOne({ vendorType: 'Lab', isActive: true });
+    const maxRadius = limitConfig ? limitConfig.kmLimit : 100;
+
+    for (let lab of labs) {
+        let distance = null;
+
+        if (lab.location?.lat) {
+            distance = await getDistance(filterLat, filterLng, lab.location.lat, lab.location.lng);
+        }
+        
+        const isBroadSearch = !!(city || search);
+
+        if (isBroadSearch || distance <= maxRadius) {
+            const [minTest, minPackage] = await Promise.all([
+                LabTest.findOne({ labId: lab._id, isActive: true }).sort({ discountPrice: 1 }).select('discountPrice'),
+                LabPackage.findOne({ labId: lab._id, isActive: true }).sort({ offerPrice: 1 }).select('offerPrice')
+            ]);
+
+            const startingPrice = Math.min(minTest?.discountPrice || Infinity, minPackage?.offerPrice || Infinity);
+
+            finalLabs.push({
+                ...lab,
+                distance: distance ? distance.toFixed(1) : "N/A",
+                startingPrice: startingPrice === Infinity ? 0 : startingPrice
+            });
+        }
+    }
+
+    finalLabs.sort((a, b) => {
+        if (a.distance === "N/A") return 1;
+        if (b.distance === "N/A") return -1;
+        return parseFloat(a.distance) - parseFloat(b.distance);
+    });
+
+    res.json({ 
+        success: true, 
+        count: finalLabs.length, 
+        locationApplied: (!lat || !lng) ? "Delhi (Default Base)" : "User GPS Base",
+        isGlobalSearch: !!(city || search),
+        data: finalLabs 
+    });
+
+} catch (error) { 
+    res.status(500).json({ message: error.message }); 
+}
 };
 // 1. GET LAB PROFILE (Sirf Lab ki basic info)
 const getLabDetails = async (req, res) => {
-    try {
-        const { id } = req.params;
+try {
+const { id } = req.params;
+const lab = await Lab.findById(id)
+        .select('name country state city address profileImage rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable isInsuranceAccepted acceptedInsurances about location documents.labImages is24x7 isActive isOnline')
+        .lean();
+    
+    // 🚨 CRITICAL CHECK: Block access if lab is inactive by Admin
+    if (!lab || lab.isActive === false) {
+        return res.status(404).json({ success: false, message: "Lab profile is inactive or not found." });
+    }
 
-        const lab = await Lab.findById(id)
-            .select('name country state city address profileImage rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable isInsuranceAccepted acceptedInsurances about location documents.labImages is24x7 isActive isOnline')
-            .lean();
+    const config = await Availability.findOne({ vendorId: id });
+    
+    let openStatus = "Closed";
+    let timingLabel = "Timings not set";
+    let nextSlot = null;
+
+    if (config) {
+        const now = moment();
+        timingLabel = `Open ${config.startTime} - ${config.endTime}`;
+
+        const isOffDay = config.offDays.includes(now.format('dddd'));
+        const startTime = moment(config.startTime, "HH:mm");
+        const endTime = moment(config.endTime, "HH:mm");
         
-        // 🚨 CRITICAL CHECK: Block access if lab is inactive by Admin
-        if (!lab || lab.isActive === false) {
-            return res.status(404).json({ success: false, message: "Lab profile is inactive or not found." });
+        if (!isOffDay && now.isBetween(startTime, endTime)) {
+            openStatus = "Open Now";
         }
 
-        const config = await Availability.findOne({ vendorId: id });
+        const allSlots = generateTimeSlots(config);
         
-        let openStatus = "Closed";
-        let timingLabel = "Timings not set";
-        let nextSlot = null;
+        const bookedCounts = await LabBooking.aggregate([
+            { $match: { labId: lab._id, appointmentDate: new Date(now.startOf('day')), status: { $ne: 'Cancelled' } } },
+            { $group: { _id: "$appointmentTime", count: { $sum: 1 } } }
+        ]);
 
-        if (config) {
-            const now = moment();
-            timingLabel = `Open ${config.startTime} - ${config.endTime}`;
-
-            const isOffDay = config.offDays.includes(now.format('dddd'));
-            const startTime = moment(config.startTime, "HH:mm");
-            const endTime = moment(config.endTime, "HH:mm");
-            
-            if (!isOffDay && now.isBetween(startTime, endTime)) {
-                openStatus = "Open Now";
-            }
-
-            const allSlots = generateTimeSlots(config);
-            
-            const bookedCounts = await LabBooking.aggregate([
-                { $match: { labId: lab._id, appointmentDate: new Date(now.startOf('day')), status: { $ne: 'Cancelled' } } },
-                { $group: { _id: "$appointmentTime", count: { $sum: 1 } } }
-            ]);
-
-            for (let slot of allSlots) {
-                const slotTime = moment(slot.time, "hh:mm A");
-                if (slotTime.isAfter(now)) {
-                    const booking = bookedCounts.find(b => b._id === slot.time);
-                    const isFull = config.maxClientsPerSlot !== 0 && (booking ? booking.count : 0) >= config.maxClientsPerSlot;
-                    
-                    if (!isFull) {
-                        nextSlot = {
-                            date: "Today",
-                            time: slot.time
-                        };
-                        break;
-                    }
+        for (let slot of allSlots) {
+            const slotTime = moment(slot.time, "hh:mm A");
+            if (slotTime.isAfter(now)) {
+                const booking = bookedCounts.find(b => b._id === slot.time);
+                const isFull = config.maxClientsPerSlot !== 0 && (booking ? booking.count : 0) >= config.maxClientsPerSlot;
+                
+                if (!isFull) {
+                    nextSlot = {
+                        date: "Today",
+                        time: slot.time
+                    };
+                    break;
                 }
             }
-
-            if (!nextSlot) {
-                nextSlot = {
-                    date: "Tomorrow",
-                    time: allSlots[0]?.time || "N/A"
-                };
-            }
         }
 
-        const recentReviews = await Review.find({ targetId: id, targetType: 'Lab' })
-            .select('userName rating comment createdAt')
-            .sort({ createdAt: -1 })
-            .limit(3)
-            .lean();
-
-        res.json({ 
-            success: true, 
-            data: {
-                ...lab,
-                openStatus,           
-                timingLabel,          
-                gallery: lab.documents?.labImages || [], 
-                nextAvailableSlot: nextSlot, 
-                recentReviews,
-                isOnline: lab.isOnline ?? true // Sends online status to UI
-            } 
-        });
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        if (!nextSlot) {
+            nextSlot = {
+                date: "Tomorrow",
+                time: allSlots[0]?.time || "N/A"
+            };
+        }
     }
-};
 
+    const recentReviews = await Review.find({ targetId: id, targetType: 'Lab' })
+        .select('userName rating comment createdAt')
+        .sort({ createdAt: -1 })
+        .limit(3)
+        .lean();
+
+    res.json({ 
+        success: true, 
+        data: {
+            ...lab,
+            openStatus,           
+            timingLabel,          
+            gallery: lab.documents?.labImages || [], 
+            nextAvailableSlot: nextSlot, 
+            recentReviews,
+            isOnline: lab.isOnline ?? true // Sends online status to UI
+        } 
+    });
+} catch (error) { 
+    res.status(500).json({ success: false, message: error.message }); 
+}
+};
 
 
 
@@ -1088,13 +1084,6 @@ const searchLabInventoryPackages = async (req, res) => {
         res.json({ success: true, count: packages.length, data: packages });
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
-
-
-
-
-
-
-
 
 
 // Helper: Normalizes any time string ("09:00", "09:00 AM", "09:00 AM - 10:00 AM") to strict 24-hr "HH:mm"
@@ -4936,6 +4925,8 @@ const mapVerifiedBillToBookingItems = async (request) => {
     return { tests, packages };
 };
 
+
+
 // =========================================================================
 // 3. PAY AND CONVERT LAB REQUEST (Saves direct bookingId & bookingCode link)
 // @route   POST /user/labs/prescription-request/pay-confirm
@@ -5613,6 +5604,7 @@ const getTestsByBodyPart = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
 // 1. GET ALL UNIQUE MAIN CATEGORIES (100% Dynamic from DB)
 // @route   GET /user/labs/main-categories
 // @access  Public
@@ -6784,8 +6776,524 @@ const getAllUserLabPackages = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+// =========================================================================
+// 1. PUBLIC: GET ALL LABS SORTED BY USER LOCATION (Nearby Labs First)
+// @route   POST /user/labs/nearby
+// @access  Public (No Token Required)
+// =========================================================================
+const getPublicNearbyLabs = async (req, res) => {
+    try {
+        const body = req.body || {};
+
+        const toAssetUrl = (filePath) => {
+            if (!filePath || typeof filePath !== 'string') return null;
+            if (filePath.startsWith('http://') || filePath.startsWith('https://')) return filePath;
+            let clean = filePath.replace(/\\/g, '/').replace(/^public\//, '');
+            if (!clean.startsWith('/')) clean = '/' + clean;
+            return clean;
+        };
+
+        const BASE_LAT = typeof DEFAULT_LAT !== 'undefined' ? DEFAULT_LAT : 28.6139;
+        const BASE_LNG = typeof DEFAULT_LNG !== 'undefined' ? DEFAULT_LNG : 77.2090;
+
+        const rawLat = body.lat ?? body.latitude ?? body.userLat;
+        const rawLng = body.lng ?? body.longitude ?? body.userLng;
+        const search = body.search ? String(body.search).trim() : '';
+        const city = body.city ? String(body.city).trim() : '';
+        const state = body.state ? String(body.state).trim() : '';
+        const country = body.country ? String(body.country).trim() : '';
+        const strictCity = body.strictCity === 'true' || body.strictCity === true;
+
+        const page = Math.max(1, parseInt(body.page ?? req.query?.page, 10) || 1);
+        const limit = Math.max(1, parseInt(body.limit ?? req.query?.limit, 10) || 20);
+        const skip = (page - 1) * limit;
+
+        const parsedLat = Number(rawLat);
+        const parsedLng = Number(rawLng);
+        const hasUserCoords =
+            rawLat !== undefined &&
+            rawLng !== undefined &&
+            String(rawLat).trim() !== '' &&
+            String(rawLng).trim() !== '' &&
+            Number.isFinite(parsedLat) &&
+            Number.isFinite(parsedLng) &&
+            (parsedLat !== 0 || parsedLng !== 0);
+
+        const filterLat = hasUserCoords ? parsedLat : BASE_LAT;
+        const filterLng = hasUserCoords ? parsedLng : BASE_LNG;
+
+        const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+        const query = {
+            profileStatus: 'Approved',
+            isActive: true
+        };
+
+        if (strictCity && city) {
+            query.city = new RegExp(`^${escapeRegex(city)}$`, 'i');
+        }
+        if (state) {
+            query.state = new RegExp(`^${escapeRegex(state)}$`, 'i');
+        }
+        if (country) {
+            query.country = new RegExp(`^${escapeRegex(country)}$`, 'i');
+        }
+        if (body.isHomeCollectionAvailable !== undefined) {
+            query.isHomeCollectionAvailable =
+                body.isHomeCollectionAvailable === 'true' || body.isHomeCollectionAvailable === true;
+        }
+        if (body.isRapidServiceAvailable !== undefined) {
+            query.isRapidServiceAvailable =
+                body.isRapidServiceAvailable === 'true' || body.isRapidServiceAvailable === true;
+        }
+        if (body.is24x7 !== undefined) {
+            query.is24x7 = body.is24x7 === 'true' || body.is24x7 === true;
+        }
+
+        if (search) {
+            const searchRx = new RegExp(escapeRegex(search), 'i');
+            query.$or = [
+                { name: searchRx },
+                { city: searchRx },
+                { state: searchRx },
+                { address: searchRx }
+            ];
+        }
+
+        const [labs, limitConfig] = await Promise.all([
+            Lab.find(query)
+                .select('name profileImage country state city address location rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable isInsuranceAccepted acceptedInsurances is24x7 isOnline about documents.labImages documents.nablNumber')
+                .lean(),
+            VendorKMLimit.findOne({ vendorType: 'Lab', isActive: true }).lean()
+        ]);
+
+        const maxRadiusKm = limitConfig ? Number(limitConfig.kmLimit || 100) : 100;
+        const labIds = labs.map((l) => l._id);
+
+        const [testStats, packageStats] = await Promise.all([
+            labIds.length > 0
+                ? LabTest.aggregate([
+                    { $match: { labId: { $in: labIds }, isActive: true } },
+                    {
+                        $group: {
+                            _id: '$labId',
+                            totalTests: { $sum: 1 },
+                            minTestPrice: { $min: { $ifNull: ['$discountPrice', '$amount'] } }
+                        }
+                    }
+                ])
+                : [],
+            labIds.length > 0
+                ? LabPackage.aggregate([
+                    { $match: { labId: { $in: labIds }, isActive: true } },
+                    {
+                        $group: {
+                            _id: '$labId',
+                            totalPackages: { $sum: 1 },
+                            minPackagePrice: { $min: { $ifNull: ['$offerPrice', '$mrp'] } }
+                        }
+                    }
+                ])
+                : []
+        ]);
+
+        const testStatsMap = new Map(testStats.map((s) => [String(s._id), s]));
+        const pkgStatsMap = new Map(packageStats.map((s) => [String(s._id), s]));
+
+        const enrichedLabs = labs.map((lab) => {
+            const labLat = Number(lab.location?.lat);
+            const labLng = Number(lab.location?.lng);
+            const hasLabCoords =
+                Number.isFinite(labLat) &&
+                Number.isFinite(labLng) &&
+                (labLat !== 0 || labLng !== 0);
+
+            const distance = hasLabCoords
+                ? calculateHaversine(filterLat, filterLng, labLat, labLng)
+                : null;
+
+            const tStat = testStatsMap.get(String(lab._id));
+            const pStat = pkgStatsMap.get(String(lab._id));
+
+            const totalTestsCount = tStat?.totalTests || 0;
+            const totalPackagesCount = pStat?.totalPackages || 0;
+            const minTestPrice = tStat?.minTestPrice ?? Infinity;
+            const minPackagePrice = pStat?.minPackagePrice ?? Infinity;
+            const minCombined = Math.min(minTestPrice, minPackagePrice);
+
+            const cityMatchScore =
+                city && lab.city && lab.city.trim().toLowerCase() === city.toLowerCase() ? 1 : 0;
+
+            return {
+                _id: lab._id,
+                name: lab.name,
+                profileImage: toAssetUrl(lab.profileImage),
+                gallery: (lab.documents?.labImages || []).map(toAssetUrl).filter(Boolean),
+                nablNumber: lab.documents?.nablNumber || '',
+                country: lab.country || '',
+                state: lab.state || '',
+                city: lab.city || '',
+                address: lab.address || '',
+                location: lab.location || { lat: 0, lng: 0 },
+                about: lab.about || '',
+                rating: lab.rating || 0,
+                totalReviews: lab.totalReviews || 0,
+                isHomeCollectionAvailable: Boolean(lab.isHomeCollectionAvailable),
+                isRapidServiceAvailable: Boolean(lab.isRapidServiceAvailable),
+                isInsuranceAccepted: Boolean(lab.isInsuranceAccepted),
+                acceptedInsurances: lab.acceptedInsurances || [],
+                is24x7: Boolean(lab.is24x7),
+                isOnline: lab.isOnline ?? true,
+                totalTestsCount,
+                totalPackagesCount,
+                startingPrice: minCombined === Infinity ? 0 : minCombined,
+                distance: distance !== null ? Number(distance.toFixed(1)) : null,
+                distanceText: distance !== null ? `${distance.toFixed(1)} km away` : 'N/A',
+                isWithinRadius: distance !== null ? distance <= maxRadiusKm : false,
+                _cityMatchScore: cityMatchScore
+            };
+        });
+
+        enrichedLabs.sort((a, b) => {
+            if (!hasUserCoords && city && a._cityMatchScore !== b._cityMatchScore) {
+                return b._cityMatchScore - a._cityMatchScore;
+            }
+            if (a.distance === null && b.distance === null) {
+                return String(a.name || '').localeCompare(String(b.name || ''));
+            }
+            if (a.distance === null) return 1;
+            if (b.distance === null) return -1;
+            if (a.distance !== b.distance) return a.distance - b.distance;
+            return (b.rating || 0) - (a.rating || 0);
+        });
+
+        const total = enrichedLabs.length;
+        const paginatedLabs = enrichedLabs
+            .slice(skip, skip + limit)
+            .map(({ _cityMatchScore, ...rest }) => rest);
+
+        return res.status(200).json({
+            success: true,
+            locationApplied: hasUserCoords ? 'User Live Location' : 'Delhi (Default Base)',
+            coordinatesUsed: { lat: filterLat, lng: filterLng },
+            maxServiceRadiusKm: maxRadiusKm,
+            total,
+            count: paginatedLabs.length,
+            currentPage: page,
+            totalPages: Math.ceil(total / limit) || 1,
+            data: paginatedLabs
+        });
+    } catch (error) {
+        console.error('getPublicNearbyLabs Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =========================================================================
+// 2. PUBLIC: GET LAB FULL DETAILS + ALL INVENTORY TESTS & PACKAGES
+// @route   GET /user/labs/public-details/:id
+// @access  Public (No Token Required)
+// =========================================================================
+const getPublicLabFullDetails = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const queryParams = req.query || {};
+
+        const toAssetUrl = (filePath) => {
+            if (!filePath || typeof filePath !== 'string') return null;
+            if (filePath.startsWith('http://') || filePath.startsWith('https://')) return filePath;
+            let clean = filePath.replace(/\\/g, '/').replace(/^public\//, '');
+            if (!clean.startsWith('/')) clean = '/' + clean;
+            return clean;
+        };
+
+        const rawLat = queryParams.lat ?? queryParams.latitude ?? queryParams.userLat;
+        const rawLng = queryParams.lng ?? queryParams.longitude ?? queryParams.userLng;
+        const search = queryParams.search ? String(queryParams.search).trim() : '';
+        const mainCategory = queryParams.mainCategory ? String(queryParams.mainCategory).trim() : '';
+        const testType = queryParams.testType ? String(queryParams.testType).trim() : '';
+
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid Lab ID format: '${id}'`
+            });
+        }
+
+        const lab = await Lab.findOne({
+            _id: id,
+            profileStatus: 'Approved',
+            isActive: true
+        })
+            .select('name email phone alternatePhone country state city address location profileImage signatureImage about rating totalReviews isHomeCollectionAvailable isRapidServiceAvailable isInsuranceAccepted acceptedInsurances is24x7 isOnline documents.labImages documents.nablNumber createdAt')
+            .lean();
+
+        if (!lab) {
+            return res.status(404).json({
+                success: false,
+                message: 'Lab not found or currently unavailable.'
+            });
+        }
+
+        const parsedLat = Number(rawLat);
+        const parsedLng = Number(rawLng);
+        const hasUserCoords =
+            rawLat !== undefined &&
+            rawLng !== undefined &&
+            String(rawLat).trim() !== '' &&
+            String(rawLng).trim() !== '' &&
+            Number.isFinite(parsedLat) &&
+            Number.isFinite(parsedLng) &&
+            (parsedLat !== 0 || parsedLng !== 0);
+
+        const labLat = Number(lab.location?.lat);
+        const labLng = Number(lab.location?.lng);
+        const hasLabCoords =
+            Number.isFinite(labLat) &&
+            Number.isFinite(labLng) &&
+            (labLat !== 0 || labLng !== 0);
+
+        const distance = hasUserCoords && hasLabCoords
+            ? await getDistance(parsedLat, parsedLng, labLat, labLng)
+            : null;
+
+        const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+        const testQuery = { labId: id, isActive: true };
+        const pkgQuery = { labId: id, isActive: true };
+
+        if (mainCategory) {
+            const catRx = new RegExp(`^${escapeRegex(mainCategory)}$`, 'i');
+            testQuery.mainCategory = catRx;
+            pkgQuery.mainCategory = catRx;
+        }
+        if (testType) {
+            testQuery.testType = testType;
+        }
+        if (search) {
+            const searchRx = new RegExp(escapeRegex(search), 'i');
+            testQuery.$or = [{ testName: searchRx }, { description: searchRx }, { mainCategory: searchRx }];
+            pkgQuery.$or = [{ packageName: searchRx }, { description: searchRx }, { category: searchRx }];
+        }
+
+        const [config, deliveryCharges, recentReviews, rawTests, rawPackages] = await Promise.all([
+            Availability.findOne({ vendorId: id }).lean(),
+            DeliveryCharge.findOne({ vendorId: id }).lean(),
+            Review.find({ targetId: id, targetType: 'Lab' })
+                .select('userName rating comment createdAt')
+                .sort({ createdAt: -1 })
+                .limit(10)
+                .lean(),
+            LabTest.find(testQuery)
+                .populate('masterTestId', 'testName testCode mainCategory category sampleType parameters pretestPreparation detailedDescription faqs gender standardMRP')
+                .sort({ testName: 1 })
+                .lean(),
+            LabPackage.find(pkgQuery)
+                .populate({ path: 'tests', model: 'MasterLabTest', select: 'testName testCode mainCategory category sampleType parameters standardMRP' })
+                .populate('masterPackageId')
+                .sort({ packageName: 1 })
+                .lean()
+        ]);
+
+        let openStatus = lab.is24x7 ? 'Open 24x7' : 'Closed';
+        let timingLabel = lab.is24x7 ? 'Open 24 Hours' : 'Timings not set';
+        let nextAvailableSlot = null;
+
+        if (config) {
+            const now = moment();
+            if (!lab.is24x7) {
+                timingLabel = `Open ${config.startTime} - ${config.endTime}`;
+                const isOffDay = Array.isArray(config.offDays) && config.offDays.includes(now.format('dddd'));
+                const startTime = moment(config.startTime, 'HH:mm');
+                const endTime = moment(config.endTime, 'HH:mm');
+                if (!isOffDay && now.isBetween(startTime, endTime)) {
+                    openStatus = 'Open Now';
+                }
+            }
+
+            const allSlots = generateTimeSlots(config);
+            const todayStart = now.clone().startOf('day').toDate();
+            const todayEnd = now.clone().endOf('day').toDate();
+
+            const bookedCounts = await LabBooking.aggregate([
+                {
+                    $match: {
+                        labId: lab._id,
+                        appointmentDate: { $gte: todayStart, $lte: todayEnd },
+                        status: { $nin: ['Cancelled', 'No-Show'] }
+                    }
+                },
+                { $group: { _id: '$appointmentTime', count: { $sum: 1 } } }
+            ]);
+
+            for (const slot of allSlots) {
+                const slotMoment = moment(slot.slotTime, 'HH:mm');
+                if (slotMoment.isAfter(now)) {
+                    const booking = bookedCounts.find(
+                        (b) => b._id === slot.displayTime || b._id === slot.slotTime
+                    );
+                    const isFull =
+                        config.maxClientsPerSlot > 0 &&
+                        (booking ? booking.count : 0) >= config.maxClientsPerSlot;
+
+                    if (!isFull) {
+                        nextAvailableSlot = {
+                            date: 'Today',
+                            time: slot.displayTime,
+                            slotTime: slot.slotTime
+                        };
+                        break;
+                    }
+                }
+            }
+
+            if (!nextAvailableSlot && allSlots.length > 0) {
+                nextAvailableSlot = {
+                    date: 'Tomorrow',
+                    time: allSlots[0].displayTime,
+                    slotTime: allSlots[0].slotTime
+                };
+            }
+        }
+
+        const tests = rawTests.map((t) => {
+            const master = t.masterTestId || {};
+            const finalPrice = t.discountPrice !== undefined && t.discountPrice !== null ? t.discountPrice : t.amount;
+            return {
+                _id: t._id,
+                labTestId: t._id,
+                masterTestId: master._id || t.masterTestId || null,
+                testName: t.testName || master.testName || '',
+                testCode: master.testCode || '',
+                mainCategory: t.mainCategory || master.mainCategory || 'Pathology',
+                category: master.category || 'General',
+                sampleType: t.sampleType || master.sampleType || 'Blood',
+                reportTime: t.reportTime || '24 Hours',
+                precaution: t.precaution || master.pretestPreparation || '',
+                description: t.description || '',
+                testType: t.testType || 'Both',
+                amount: Number(t.amount || 0),
+                discountPercent: Number(t.discountPercent || 0),
+                discountPrice: Number(finalPrice || 0),
+                gender: master.gender || 'Both',
+                parameters: master.parameters || [],
+                customParameters: t.customParameters || [],
+                isActive: t.isActive
+            };
+        });
+
+        const packages = rawPackages.map((pkg) => {
+            const master = pkg.masterPackageId || {};
+            const unifiedMasterId = pkg.isCustom ? pkg._id : (master._id || pkg._id);
+            const finalOfferPrice = pkg.offerPrice !== undefined && pkg.offerPrice !== null ? pkg.offerPrice : pkg.mrp;
+
+            return {
+                _id: pkg._id,
+                labPackageId: pkg._id,
+                masterPackageId: unifiedMasterId,
+                isCustom: Boolean(pkg.isCustom),
+                packageName: pkg.packageName,
+                shortDescription: pkg.shortDescription || master.shortDescription || '',
+                longDescription: pkg.longDescription || master.longDescription || '',
+                description: pkg.description || pkg.shortDescription || master.shortDescription || '',
+                mainCategory: pkg.mainCategory || master.mainCategory || 'Pathology',
+                category: pkg.category || master.category || '',
+                sampleTypes: (pkg.sampleTypes?.length ? pkg.sampleTypes : pkg.sampleType) || master.sampleTypes || [],
+                reportTime: pkg.reportTime || master.reportTime || '24 Hours',
+                isFastingRequired: pkg.isFastingRequired !== undefined ? pkg.isFastingRequired : Boolean(master.isFastingRequired),
+                fastingDuration: pkg.fastingDuration || master.fastingDuration || '',
+                preparations: (pkg.preparations?.length ? pkg.preparations : master.preparations) || [],
+                precaution: pkg.precaution || '',
+                detailedDescription: (pkg.detailedDescription?.length ? pkg.detailedDescription : master.detailedDescription) || [],
+                faqs: (pkg.faqs?.length ? pkg.faqs : master.faqs) || [],
+                gender: pkg.gender || master.gender || 'Both',
+                ageGroup: pkg.ageGroup || master.ageGroup || 'All',
+                tags: (pkg.tags?.length ? pkg.tags : master.tags) || [],
+                lifestyleTags: (pkg.lifestyleTags?.length ? pkg.lifestyleTags : master.lifestyleTags) || [],
+                packageImage: toAssetUrl(pkg.packageImage || master.packageImage || null),
+                mrp: Number(pkg.mrp || 0),
+                discountPercent: Number(pkg.discountPercent || 0),
+                offerPrice: Number(finalOfferPrice || 0),
+                totalTestsIncluded: pkg.totalTestsIncluded || (Array.isArray(pkg.tests) ? pkg.tests.length : 0),
+                tests: pkg.tests || [],
+                isActive: pkg.isActive
+            };
+        });
+
+        const minTestPrice = tests.length > 0 ? Math.min(...tests.map((t) => t.discountPrice)) : Infinity;
+        const minPackagePrice = packages.length > 0 ? Math.min(...packages.map((p) => p.offerPrice)) : Infinity;
+        const startingPrice = Math.min(minTestPrice, minPackagePrice);
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                labDetails: {
+                    _id: lab._id,
+                    name: lab.name,
+                    email: lab.email || '',
+                    phone: lab.phone || '',
+                    alternatePhone: lab.alternatePhone || '',
+                    country: lab.country || '',
+                    state: lab.state || '',
+                    city: lab.city || '',
+                    address: lab.address || '',
+                    location: lab.location || { lat: 0, lng: 0 },
+                    profileImage: toAssetUrl(lab.profileImage),
+                    gallery: (lab.documents?.labImages || []).map(toAssetUrl).filter(Boolean),
+                    nablNumber: lab.documents?.nablNumber || '',
+                    about: lab.about || '',
+                    rating: lab.rating || 0,
+                    totalReviews: lab.totalReviews || 0,
+                    isHomeCollectionAvailable: Boolean(lab.isHomeCollectionAvailable),
+                    isRapidServiceAvailable: Boolean(lab.isRapidServiceAvailable),
+                    isInsuranceAccepted: Boolean(lab.isInsuranceAccepted),
+                    acceptedInsurances: lab.acceptedInsurances || [],
+                    is24x7: Boolean(lab.is24x7),
+                    isOnline: lab.isOnline ?? true,
+                    openStatus,
+                    timingLabel,
+                    nextAvailableSlot,
+                    distance: distance !== null ? Number(distance.toFixed(1)) : null,
+                    distanceText: distance !== null ? `${distance.toFixed(1)} km away` : 'N/A',
+                    deliveryCharges: deliveryCharges
+                        ? {
+                            fixedPrice: deliveryCharges.fixedPrice,
+                            fixedDistance: deliveryCharges.fixedDistance,
+                            pricePerKM: deliveryCharges.pricePerKM,
+                            freeDeliveryThreshold: deliveryCharges.freeDeliveryThreshold,
+                            fastDeliveryExtra: deliveryCharges.fastDeliveryExtra,
+                            isRapidAvailable: deliveryCharges.isRapidAvailable,
+                            isCodAvailable: deliveryCharges.isCodAvailable
+                        }
+                        : {
+                            fixedPrice: 40,
+                            fixedDistance: 5,
+                            pricePerKM: 10,
+                            freeDeliveryThreshold: 500,
+                            fastDeliveryExtra: 25,
+                            isRapidAvailable: true,
+                            isCodAvailable: true
+                        }
+                },
+                inventorySummary: {
+                    totalTestsCount: tests.length,
+                    totalPackagesCount: packages.length,
+                    startingTestPrice: minTestPrice === Infinity ? 0 : minTestPrice,
+                    startingPackagePrice: minPackagePrice === Infinity ? 0 : minPackagePrice,
+                    startingPrice: startingPrice === Infinity ? 0 : startingPrice
+                },
+                tests,
+                packages,
+                recentReviews
+            }
+        });
+    } catch (error) {
+        console.error('getPublicLabFullDetails Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
 module.exports = { 
-        getStandardCatalogTests,searchStandardTests, getStandardPackages, searchStandardPackages,getFemaleStandardPackages,getFemaleStandardTests,getSearchSuggestions,getLabSuggestions,
+    getStandardCatalogTests,searchStandardTests, getStandardPackages, searchStandardPackages,getFemaleStandardPackages,getFemaleStandardTests,getSearchSuggestions,getLabSuggestions,
     getLabs, getLabDetails,getLabInventoryTests,searchLabInventoryTests,getLabInventoryPackages,searchLabInventoryPackages,
     
     getLabSlots, getLabDeliveryCharges,
@@ -6807,5 +7315,5 @@ module.exports = {
     verifyLabPrescriptionPayment,
     retryLabPayment,getAllCategories,getTestsByCategory,getBodyPartsList,getTestsByBodyPart,
        getMainCategories, getTestsByMainCategory ,searchAllTestsAndPackages,
-    getAllUserLabTests,getAllUserLabPackages
+    getAllUserLabTests,getAllUserLabPackages,getPublicNearbyLabs,getPublicLabFullDetails
 };
