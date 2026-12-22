@@ -46,6 +46,7 @@ const searchMasterMedicines = async (req, res) => {
     }
 };
 
+
 // 2. Kisi ek specific medicine ki detail dekhna (Master List se)
 // Endpoint: GET /provider/pharmacy/inventory/getMaster/details/:id
 const getMasterMedicineById = async (req, res) => {
@@ -59,6 +60,8 @@ const getMasterMedicineById = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
 
 // --- AAPKE PURANE FUNCTIONS ---
 
@@ -169,32 +172,52 @@ const updateInventoryItem = async (req, res) => {
 const getMyInventory = async (req, res) => {
     try {
         const pharmacyId = req.user.id;
+        const rawSearch = (req.query.search || req.query.query || '').trim().toLowerCase();
+
         const list = await MedicineInventory.find({ pharmacyId })
             .populate('medicineId', 'name manufacturers image_url salt_composition mrp')
             .sort({ updatedAt: -1 });
 
-        // Formatting response to keep old structures intact while adding master reference MRP [cite: 1.1.2]
-        const formattedList = list.map(item => {
+        let formattedList = list.map(item => {
             const obj = item.toObject();
-            
+
             if (obj.medicineId && obj.mrp !== undefined) {
-                // 1. Capture the original Admin-defined master MRP before overwriting [cite: 1.1.2]
                 const originalMasterMrp = obj.medicineId.mrp ? obj.medicineId.mrp.toString() : "0";
-                
-                // 2. Keep the populated 'mrp' synced with batch MRP for old frontend compatibility [cite: 1.1.2]
-                obj.medicineId.mrp = obj.mrp.toString(); 
-                
-                // 🚨 NEW KEY: Append the original Admin master catalog MRP inside the populated object [cite: 1.1.2]
-                obj.medicineId.masterMrp = originalMasterMrp; 
+                obj.medicineId.mrp = obj.mrp.toString();
+                obj.medicineId.masterMrp = originalMasterMrp;
             }
             return obj;
         });
 
-        res.status(200).json({ success: true, data: formattedList });
-    } catch (error) { 
-        res.status(500).json({ success: false, message: error.message }); 
+        // Search filter (if ?search= or ?query= is passed)
+        if (rawSearch !== '') {
+            formattedList = formattedList.filter(item => {
+                const medName = (item.medicineId?.name || '').toLowerCase();
+                const salt = (item.medicineId?.salt_composition || '').toLowerCase();
+                const manufacturer = (item.medicineId?.manufacturers || '').toLowerCase();
+                const batchNo = (item.batch_number || '').toLowerCase();
+                const hsnNo = (item.hsn_number || '').toLowerCase();
+
+                return (
+                    medName.includes(rawSearch) ||
+                    salt.includes(rawSearch) ||
+                    manufacturer.includes(rawSearch) ||
+                    batchNo.includes(rawSearch) ||
+                    hsnNo.includes(rawSearch)
+                );
+            });
+        }
+
+        res.status(200).json({
+            success: true,
+            count: formattedList.length,
+            data: formattedList
+        });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
     }
 };
+
 
 // 🌟 4. NEW API: GET MY NON-PRESCRIPTION INVENTORY (OTC Only)
 const getMyNonPrescriptionInventory = async (req, res) => {

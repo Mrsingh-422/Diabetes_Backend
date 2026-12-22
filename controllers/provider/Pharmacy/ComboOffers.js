@@ -1,7 +1,7 @@
 // controllers/provider/Pharmacy/ComboOffers.js
 const PharmacyComboOffer = require('../../../models/PharmacyComboOffer');
 const MedicineInventory = require('../../../models/MedicineInventory');
-
+const mongoose = require('mongoose');
 // 1. DEPLOY BOGO OFFER (Create Campaign with Multiple Images)
 const createComboOffer = async (req, res) => {
     try {
