@@ -248,7 +248,7 @@ app.use('/api/chat', require('./routes/user/Doctor/ChatRoutes')); // Doctor-User
 // --- user hospital ---
 // app.use('/user/hospital', require('./routes/user/Hospital/BookHospitalRoute'));
 // --- user others ---
-// app.use('/user/subscriptions', require('./routes/user/others/SubscriptionRoute'));
+ app.use('/user/subscriptions', require('./routes/user/others/SubscriptionRoute'));
 // --- user lab ---
 app.use('/user/labs', require('./routes/user/Lab/BookLabRoute'));
 app.use('/user/cart', require('./routes/user/Lab/CartRoute'));
@@ -258,7 +258,7 @@ app.use('/user/pharmacy', require('./routes/user/Pharmacy/BookPharmacyRoute'));
 app.use('/user/medicine', require('./routes/user/Pharmacy/MedicineInventoryUserRoute'));
 
 // ============================  Ambulance start ===============================================
-// app.use('/user/ambulance', require('./routes/user/Ambulance/AmbulanceBookRoute'));
+//  app.use('/user/ambulance', require('./routes/user/Ambulance/AmbulanceBookRoute'));
 app.use('/admin/ambulances', require('./routes/admin/Ambulance/adminAmbulanceRoute'));
 app.use('/api/user/ambulance', require('./routes/user/Ambulance/userAmbulanceRoute'));
 app.use('/api/user/ambulance/booking', require('./routes/user/Ambulance/ambulanceBookingRoute'));

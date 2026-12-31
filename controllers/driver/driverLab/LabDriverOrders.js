@@ -594,12 +594,66 @@ const deliverSampleToLab = async (req, res) => {
 // ==========================================
 // 3. DYNAMIC BOOKING & PATIENT ADDITIONS (Figma 14, 15, 16, 17, 24)
 // ==========================================
+// ✅ ADDED: Extract & Normalize nameOfTest, Vial, sampleQuantity for Driver LabBooking
+const extractLabBookingSampleFields = (body = {}, existing = {}) => {
+    let rawSampleDetails = body.sampleDetails ?? body.samples ?? null;
+    if (typeof rawSampleDetails === 'string') {
+        try { rawSampleDetails = JSON.parse(rawSampleDetails); } catch (e) { rawSampleDetails = null; }
+    }
 
+    let normalizedSampleDetails = Array.isArray(existing.sampleDetails)
+        ? existing.sampleDetails.map((s) => (typeof s.toObject === 'function' ? s.toObject() : { ...s }))
+        : [];
+
+    if (Array.isArray(rawSampleDetails)) {
+        normalizedSampleDetails = rawSampleDetails
+            .filter((item) => item && typeof item === 'object')
+            .map((item) => ({
+                nameOfTest: String(item.nameOfTest ?? item.testName ?? item.name ?? '').trim(),
+                Vial: String(item.Vial ?? item.vial ?? '').trim(),
+                sampleQuantity: String(item.sampleQuantity ?? '').trim()
+            }));
+    }
+
+    const rawNameOfTest = body.nameOfTest !== undefined ? body.nameOfTest : undefined;
+    const rawVial = body.Vial !== undefined ? body.Vial : body.vial;
+    const rawSampleQty = body.sampleQuantity !== undefined ? body.sampleQuantity : undefined;
+
+    let nameOfTest = rawNameOfTest !== undefined
+        ? String(rawNameOfTest).trim()
+        : (existing.nameOfTest || '');
+
+    let Vial = rawVial !== undefined
+        ? String(rawVial).trim()
+        : (existing.Vial || '');
+
+    let sampleQuantity = rawSampleQty !== undefined
+        ? String(rawSampleQty).trim()
+        : (existing.sampleQuantity || '');
+
+    if (normalizedSampleDetails.length > 0) {
+        if (!nameOfTest && rawNameOfTest === undefined) {
+            nameOfTest = normalizedSampleDetails.map((s) => s.nameOfTest).filter(Boolean).join(', ');
+        }
+        if (!Vial && rawVial === undefined) {
+            Vial = normalizedSampleDetails.map((s) => s.Vial).filter(Boolean).join(', ');
+        }
+        if (!sampleQuantity && rawSampleQty === undefined) {
+            sampleQuantity = normalizedSampleDetails.map((s) => s.sampleQuantity).filter(Boolean).join(', ');
+        }
+    }
+
+    return {
+        nameOfTest,
+        Vial,
+        sampleQuantity,
+        sampleDetails: normalizedSampleDetails
+    };
+};
 // Create Fresh Diagnostic Booking from Patient's House (Figma Screen 14, 15)
 const createBookingAtHome = async (req, res) => {
     try {
         const phlebotomistId = req.user.id;
-        // 🔴 CHANGED: Get real Lab ID from driver.vendorId (never use driver ID as labId)
         const labId = req.user.vendorId;
         if (!labId) {
             return res.status(400).json({ success: false, message: "Driver is not linked to any Lab." });
@@ -618,7 +672,7 @@ const createBookingAtHome = async (req, res) => {
             return res.status(400).json({ success: false, message: "Patient name and phone are required." });
         }
 
-        // 🔴 CHANGED: Resolve or create real Patient User account instead of saving driverId as userId
+        // Resolve or create real Patient User account
         let patientUser = null;
         if (bodyUserId && mongoose.isValidObjectId(bodyUserId)) {
             patientUser = await User.findById(bodyUserId);
@@ -640,21 +694,111 @@ const createBookingAtHome = async (req, res) => {
             }
         }
 
-        // ✅ ADDED: Populate test/package names & prices properly
-        const testIds = Array.isArray(testsSelected) ? testsSelected : [];
-        const pkgIds = Array.isArray(packagesSelected) ? packagesSelected : [];
+        // ✅ ADDED: Safely parse testsSelected & packagesSelected (supports Array or JSON string, IDs or Objects)
+        let parsedTestsInput = testsSelected;
+        if (typeof parsedTestsInput === 'string') {
+            try { parsedTestsInput = JSON.parse(parsedTestsInput); } catch (e) { parsedTestsInput = []; }
+        }
+        let parsedPackagesInput = packagesSelected;
+        if (typeof parsedPackagesInput === 'string') {
+            try { parsedPackagesInput = JSON.parse(parsedPackagesInput); } catch (e) { parsedPackagesInput = []; }
+        }
+
+        const rawTestsArr = Array.isArray(parsedTestsInput) ? parsedTestsInput : [];
+        const testIds = rawTestsArr
+            .map(item => (item && typeof item === 'object' ? (item.testId || item._id || item.id) : item))
+            .filter(id => id && mongoose.isValidObjectId(id));
+
+        const pkgIds = (Array.isArray(parsedPackagesInput) ? parsedPackagesInput : [])
+            .map(item => (item && typeof item === 'object' ? (item.packageId || item._id || item.id) : item))
+            .filter(id => id && mongoose.isValidObjectId(id));
 
         const [foundTests, foundPackages] = await Promise.all([
             testIds.length > 0 ? LabTest.find({ _id: { $in: testIds } }).select('testName discountPrice amount precaution').lean() : [],
             pkgIds.length > 0 ? LabPackage.find({ _id: { $in: pkgIds } }).select('packageName offerPrice mrp precaution').lean() : []
         ]);
 
-        const mappedTests = foundTests.map(t => ({
-            testId: t._id,
-            name: t.testName,
-            price: Number(t.discountPrice ?? t.amount ?? 0),
-            precaution: t.precaution || ""
-        }));
+        // ✅ ADDED: Extract top-level / array sample fields (nameOfTest, Vial, sampleQuantity, sampleDetails)
+        const sampleFields = extractLabBookingSampleFields(req.body || {}, {});
+
+        // ✅ ADDED: Map tests along with per-test nameOfTest, Vial, sampleQuantity
+        const mappedTests = foundTests.map(t => {
+            const tIdStr = String(t._id);
+            const tNameLower = String(t.testName || '').trim().toLowerCase();
+
+            // Check if caller passed sample metadata inside testsSelected object
+            const rawInputObj = rawTestsArr.find(
+                item => item && typeof item === 'object' && String(item.testId || item._id || item.id) === tIdStr
+            );
+
+            // Check if caller passed matching entry in sampleDetails[]
+            const matchedDetail = sampleFields.sampleDetails.find(
+                s => s.nameOfTest && s.nameOfTest.toLowerCase() === tNameLower
+            );
+
+            const itemNameOfTest = String(
+                rawInputObj?.nameOfTest ??
+                matchedDetail?.nameOfTest ??
+                (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tNameLower
+                    ? sampleFields.nameOfTest
+                    : t.testName)
+            ).trim();
+
+            const itemVial = String(
+                rawInputObj?.Vial ??
+                rawInputObj?.vial ??
+                matchedDetail?.Vial ??
+                (foundTests.length === 1 || (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tNameLower)
+                    ? sampleFields.Vial
+                    : '')
+            ).trim();
+
+            const itemSampleQuantity = String(
+                rawInputObj?.sampleQuantity ??
+                matchedDetail?.sampleQuantity ??
+                (foundTests.length === 1 || (sampleFields.nameOfTest && sampleFields.nameOfTest.toLowerCase() === tNameLower)
+                    ? sampleFields.sampleQuantity
+                    : '')
+            ).trim();
+
+            return {
+                testId: t._id,
+                name: t.testName,
+                nameOfTest: itemNameOfTest,      // ✅ ADDED
+                Vial: itemVial,                  // ✅ ADDED
+                sampleQuantity: itemSampleQuantity, // ✅ ADDED
+                price: Number(t.discountPrice ?? t.amount ?? 0),
+                precaution: t.precaution || ""
+            };
+        });
+
+        // ✅ ADDED: Auto-sync sampleDetails & top-level summary if per-test vial/qty was sent in testsSelected
+        if (sampleFields.sampleDetails.length === 0) {
+            const perTestSamples = mappedTests
+                .filter(t => t.Vial || t.sampleQuantity)
+                .map(t => ({
+                    nameOfTest: t.nameOfTest || t.name,
+                    Vial: t.Vial,
+                    sampleQuantity: t.sampleQuantity
+                }));
+            if (perTestSamples.length > 0) {
+                sampleFields.sampleDetails = perTestSamples;
+                if (!sampleFields.nameOfTest) {
+                    sampleFields.nameOfTest = perTestSamples.map(s => s.nameOfTest).filter(Boolean).join(', ');
+                }
+                if (!sampleFields.Vial) {
+                    sampleFields.Vial = perTestSamples.map(s => s.Vial).filter(Boolean).join(', ');
+                }
+                if (!sampleFields.sampleQuantity) {
+                    sampleFields.sampleQuantity = perTestSamples.map(s => s.sampleQuantity).filter(Boolean).join(', ');
+                }
+            }
+        }
+
+        // ✅ ADDED: If Vial / sampleQuantity was sent without nameOfTest, fill nameOfTest from selected tests
+        if ((sampleFields.Vial || sampleFields.sampleQuantity) && !sampleFields.nameOfTest && mappedTests.length > 0) {
+            sampleFields.nameOfTest = mappedTests.map(t => t.name).filter(Boolean).join(', ');
+        }
 
         const mappedPackages = foundPackages.map(p => ({
             packageId: p._id,
@@ -667,11 +811,11 @@ const createBookingAtHome = async (req, res) => {
 
         let newOrder = await LabBooking.create({
             bookingId,
-            userId: patientUser._id, // 🔴 CHANGED: Real patient User ID
-            labId,                   // 🔴 CHANGED: Real Lab ID
+            userId: patientUser._id,
+            labId,
             bookingType: "Direct",
             patients: [{
-                patientId: "Self",   // ✅ ADDED: Required by LabBooking schema
+                patientId: "Self",
                 name: String(name).trim(),
                 age: dob ? Math.max(1, new Date().getFullYear() - new Date(dob).getFullYear()) : 30,
                 gender: ['Male', 'Female', 'Other'].includes(gender) ? gender : 'Male',
@@ -681,6 +825,12 @@ const createBookingAtHome = async (req, res) => {
                 tests: mappedTests,
                 packages: mappedPackages
             },
+            // ✅ ADDED: Save Vial, Test Name & Sample Quantity fields on LabBooking
+            nameOfTest: sampleFields.nameOfTest,
+            Vial: sampleFields.Vial,
+            sampleQuantity: sampleFields.sampleQuantity,
+            sampleDetails: sampleFields.sampleDetails,
+
             collectionType: "Home Collection",
             address: {
                 name: String(name).trim(),
