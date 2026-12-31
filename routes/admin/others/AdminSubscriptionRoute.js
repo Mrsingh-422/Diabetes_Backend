@@ -6,10 +6,12 @@ const {
     getAllSubscriptionPlansByAdmin,
     updateSubscriptionPlanByAdmin,
     deleteSubscriptionPlanByAdmin,
-    toggleSubscriptionPlanStatusByAdmin
+    toggleSubscriptionPlanStatusByAdmin,
+    getSubscriptionCategories
 } = require('../../../controllers/admin/others/AdminSubscription');
 
 // Base URL: /admin/subscriptions
+router.get('/categories', getSubscriptionCategories);
 router.post('/create', protect('admin'), checkRoleAccess(15), createSubscriptionPlanByAdmin);
 router.get('/list', protect('admin'), checkRoleAccess(15), getAllSubscriptionPlansByAdmin);
 router.put('/update/:id', protect('admin'), checkRoleAccess(15), updateSubscriptionPlanByAdmin);

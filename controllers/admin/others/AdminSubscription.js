@@ -265,10 +265,52 @@ const deleteSubscriptionPlanByAdmin = async (req, res) => {
     }
 };
 
+// 6. PUBLIC: GET SUBSCRIPTION CATEGORIES
+// Endpoint: GET /admin/subscriptions/categories
+const getSubscriptionCategories = async (req, res) => {
+    try {
+        const { isActive, isDiseaseSpecific, search, all } = req.query;
+
+        const filter = {};
+
+        // Default: Sirf active categories return karega (Admin ?all=true ya ?isActive=false bhej sakta hai)
+        if (all !== 'true') {
+            if (isActive !== undefined) {
+                filter.isActive = isActive === 'true';
+            } else {
+                filter.isActive = true;
+            }
+        }
+
+        if (isDiseaseSpecific !== undefined) {
+            filter.isDiseaseSpecific = isDiseaseSpecific === 'true';
+        }
+
+        if (search && String(search).trim() !== '') {
+            filter.name = { $regex: String(search).trim(), $options: 'i' };
+        }
+
+        const categories = await SubscriptionCategory.find(filter)
+            .sort({ displayOrder: 1, createdAt: -1 })
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            count: categories.length,
+            data: categories
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
 module.exports = {
     createSubscriptionPlanByAdmin,
     getAllSubscriptionPlansByAdmin,
     updateSubscriptionPlanByAdmin,
     toggleSubscriptionPlanStatusByAdmin,
-    deleteSubscriptionPlanByAdmin
+    deleteSubscriptionPlanByAdmin,
+    getSubscriptionCategories
 };
