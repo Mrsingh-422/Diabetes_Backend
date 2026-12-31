@@ -1,10 +1,451 @@
-// controllers/admin/others/AdminSubscription.js
 const mongoose = require('mongoose');
 const SubscriptionPlan = require('../../../models/SubscriptionPlan');
 const SubscriptionCategory = require('../../../models/SubscriptionCategory');
 const SubscriptionDisease = require('../../../models/SubscriptionDisease');
 
-// 1. CREATE SUBSCRIPTION PLAN
+const makeSlug = (str) =>
+    String(str)
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '');
+
+// ==========================================
+// 1. SUBSCRIPTION CATEGORY CRUD
+// ==========================================
+
+const createSubscriptionCategoryByAdmin = async (req, res) => {
+    try {
+        const { name, description, iconImage, isDiseaseSpecific, displayOrder, isActive } = req.body;
+
+        if (!name || String(name).trim() === '') {
+            return res.status(400).json({ success: false, message: "Category name is required." });
+        }
+
+        const cleanName = String(name).trim();
+        const exists = await SubscriptionCategory.findOne({ name: new RegExp(`^${cleanName}$`, 'i') });
+        if (exists) {
+            return res.status(400).json({ success: false, message: `Category '${cleanName}' already exists.` });
+        }
+
+        const newCategory = await SubscriptionCategory.create({
+            name: cleanName,
+            slug: makeSlug(cleanName),
+            description: description || "",
+            iconImage: iconImage || null,
+            isDiseaseSpecific: isDiseaseSpecific !== undefined ? Boolean(isDiseaseSpecific === true || isDiseaseSpecific === 'true') : false,
+            displayOrder: displayOrder !== undefined ? Number(displayOrder) : 0,
+            isActive: isActive !== undefined ? Boolean(isActive === true || isActive === 'true') : true
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: "Subscription category created successfully.",
+            data: newCategory
+        });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: "Category name already exists." });
+        }
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const getSubscriptionCategories = async (req, res) => {
+    try {
+        const { isActive, isDiseaseSpecific, search, all } = req.query;
+        const filter = {};
+
+        if (all !== 'true') {
+            if (isActive !== undefined) {
+                filter.isActive = isActive === 'true';
+            } else {
+                filter.isActive = true;
+            }
+        }
+
+        if (isDiseaseSpecific !== undefined) {
+            filter.isDiseaseSpecific = isDiseaseSpecific === 'true';
+        }
+
+        if (search && String(search).trim() !== '') {
+            filter.name = { $regex: String(search).trim(), $options: 'i' };
+        }
+
+        const categories = await SubscriptionCategory.find(filter)
+            .sort({ displayOrder: 1, createdAt: -1 })
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            count: categories.length,
+            data: categories
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const updateSubscriptionCategoryByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Category ID format." });
+        }
+
+        const { name, description, iconImage, isDiseaseSpecific, displayOrder, isActive } = req.body;
+        const updateData = {};
+
+        if (name !== undefined) {
+            const cleanName = String(name).trim();
+            if (!cleanName) {
+                return res.status(400).json({ success: false, message: "Category name cannot be empty." });
+            }
+            const duplicate = await SubscriptionCategory.findOne({
+                _id: { $ne: id },
+                name: new RegExp(`^${cleanName}$`, 'i')
+            });
+            if (duplicate) {
+                return res.status(400).json({ success: false, message: `Category '${cleanName}' already exists.` });
+            }
+            updateData.name = cleanName;
+            updateData.slug = makeSlug(cleanName);
+        }
+
+        if (description !== undefined) updateData.description = description;
+        if (iconImage !== undefined) updateData.iconImage = iconImage;
+        if (isDiseaseSpecific !== undefined) updateData.isDiseaseSpecific = Boolean(isDiseaseSpecific === true || isDiseaseSpecific === 'true');
+        if (displayOrder !== undefined) updateData.displayOrder = Number(displayOrder);
+        if (isActive !== undefined) updateData.isActive = Boolean(isActive === true || isActive === 'true');
+
+        const updatedCategory = await SubscriptionCategory.findByIdAndUpdate(
+            id,
+            { $set: updateData },
+            { new: true }
+        );
+
+        if (!updatedCategory) {
+            return res.status(404).json({ success: false, message: "Subscription category not found." });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Subscription category updated successfully.",
+            data: updatedCategory
+        });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: "Category name already exists." });
+        }
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const toggleSubscriptionCategoryStatusByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Category ID format." });
+        }
+
+        const category = await SubscriptionCategory.findById(id);
+        if (!category) {
+            return res.status(404).json({ success: false, message: "Subscription category not found." });
+        }
+
+        if (req.body && req.body.isActive !== undefined) {
+            category.isActive = req.body.isActive === true || req.body.isActive === 'true';
+        } else {
+            category.isActive = !category.isActive;
+        }
+
+        await category.save();
+
+        return res.status(200).json({
+            success: true,
+            message: `Category '${category.name}' is now ${category.isActive ? 'Active' : 'Inactive'}.`,
+            data: {
+                _id: category._id,
+                name: category.name,
+                isActive: category.isActive
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const deleteSubscriptionCategoryByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Category ID format." });
+        }
+
+        const [linkedDiseases, linkedPlans] = await Promise.all([
+            SubscriptionDisease.countDocuments({ categoryId: id }),
+            SubscriptionPlan.countDocuments({ categoryId: id })
+        ]);
+
+        if (linkedDiseases > 0 || linkedPlans > 0) {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot delete category. It is linked to ${linkedDiseases} disease(s) and ${linkedPlans} plan(s).`
+            });
+        }
+
+        const deleted = await SubscriptionCategory.findByIdAndDelete(id);
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: "Subscription category not found." });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Subscription category deleted successfully."
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// 2. SUBSCRIPTION DISEASE CRUD
+// ==========================================
+
+const createSubscriptionDiseaseByAdmin = async (req, res) => {
+    try {
+        const { categoryId, name, description, iconImage, isActive } = req.body;
+
+        if (!categoryId || !name || String(name).trim() === '') {
+            return res.status(400).json({
+                success: false,
+                message: "categoryId and disease name are required."
+            });
+        }
+
+        if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+            return res.status(400).json({ success: false, message: "Invalid categoryId format." });
+        }
+
+        const categoryExists = await SubscriptionCategory.findById(categoryId).lean();
+        if (!categoryExists) {
+            return res.status(404).json({ success: false, message: "Parent subscription category not found." });
+        }
+
+        const cleanName = String(name).trim();
+        const duplicate = await SubscriptionDisease.findOne({
+            categoryId,
+            name: new RegExp(`^${cleanName}$`, 'i')
+        });
+        if (duplicate) {
+            return res.status(400).json({
+                success: false,
+                message: `Disease '${cleanName}' already exists under this category.`
+            });
+        }
+
+        const newDisease = await SubscriptionDisease.create({
+            categoryId,
+            name: cleanName,
+            slug: makeSlug(cleanName),
+            description: description || "",
+            iconImage: iconImage || null,
+            isActive: isActive !== undefined ? Boolean(isActive === true || isActive === 'true') : true
+        });
+
+        const populated = await SubscriptionDisease.findById(newDisease._id)
+            .populate('categoryId', 'name slug isDiseaseSpecific');
+
+        return res.status(201).json({
+            success: true,
+            message: "Subscription disease created successfully.",
+            data: populated
+        });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: "Disease already exists under this category."
+            });
+        }
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const getSubscriptionDiseases = async (req, res) => {
+    try {
+        const { categoryId, isActive, search, all } = req.query;
+        const filter = {};
+
+        if (categoryId && mongoose.Types.ObjectId.isValid(categoryId)) {
+            filter.categoryId = categoryId;
+        }
+
+        if (all !== 'true') {
+            if (isActive !== undefined) {
+                filter.isActive = isActive === 'true';
+            } else {
+                filter.isActive = true;
+            }
+        }
+
+        if (search && String(search).trim() !== '') {
+            filter.name = { $regex: String(search).trim(), $options: 'i' };
+        }
+
+        const diseases = await SubscriptionDisease.find(filter)
+            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .sort({ createdAt: -1 })
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            count: diseases.length,
+            data: diseases
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const updateSubscriptionDiseaseByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Disease ID format." });
+        }
+
+        const existingDisease = await SubscriptionDisease.findById(id);
+        if (!existingDisease) {
+            return res.status(404).json({ success: false, message: "Subscription disease not found." });
+        }
+
+        const { categoryId, name, description, iconImage, isActive } = req.body;
+        const updateData = {};
+
+        let targetCategoryId = existingDisease.categoryId;
+        if (categoryId !== undefined) {
+            if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+                return res.status(400).json({ success: false, message: "Invalid categoryId format." });
+            }
+            const catExists = await SubscriptionCategory.findById(categoryId).lean();
+            if (!catExists) {
+                return res.status(404).json({ success: false, message: "Parent subscription category not found." });
+            }
+            updateData.categoryId = categoryId;
+            targetCategoryId = categoryId;
+        }
+
+        if (name !== undefined) {
+            const cleanName = String(name).trim();
+            if (!cleanName) {
+                return res.status(400).json({ success: false, message: "Disease name cannot be empty." });
+            }
+            const duplicate = await SubscriptionDisease.findOne({
+                _id: { $ne: id },
+                categoryId: targetCategoryId,
+                name: new RegExp(`^${cleanName}$`, 'i')
+            });
+            if (duplicate) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Disease '${cleanName}' already exists under this category.`
+                });
+            }
+            updateData.name = cleanName;
+            updateData.slug = makeSlug(cleanName);
+        }
+
+        if (description !== undefined) updateData.description = description;
+        if (iconImage !== undefined) updateData.iconImage = iconImage;
+        if (isActive !== undefined) updateData.isActive = Boolean(isActive === true || isActive === 'true');
+
+        const updatedDisease = await SubscriptionDisease.findByIdAndUpdate(
+            id,
+            { $set: updateData },
+            { new: true }
+        ).populate('categoryId', 'name slug isDiseaseSpecific');
+
+        return res.status(200).json({
+            success: true,
+            message: "Subscription disease updated successfully.",
+            data: updatedDisease
+        });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: "Disease already exists under this category."
+            });
+        }
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const toggleSubscriptionDiseaseStatusByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Disease ID format." });
+        }
+
+        const disease = await SubscriptionDisease.findById(id);
+        if (!disease) {
+            return res.status(404).json({ success: false, message: "Subscription disease not found." });
+        }
+
+        if (req.body && req.body.isActive !== undefined) {
+            disease.isActive = req.body.isActive === true || req.body.isActive === 'true';
+        } else {
+            disease.isActive = !disease.isActive;
+        }
+
+        await disease.save();
+
+        return res.status(200).json({
+            success: true,
+            message: `Disease '${disease.name}' is now ${disease.isActive ? 'Active' : 'Inactive'}.`,
+            data: {
+                _id: disease._id,
+                name: disease.name,
+                isActive: disease.isActive
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const deleteSubscriptionDiseaseByAdmin = async (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid Disease ID format." });
+        }
+
+        const deleted = await SubscriptionDisease.findByIdAndDelete(id);
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: "Subscription disease not found." });
+        }
+
+        await SubscriptionPlan.updateMany(
+            { diseaseIds: id },
+            { $pull: { diseaseIds: id } }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Subscription disease deleted successfully."
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// 3. SUBSCRIPTION PLAN CRUD
+// ==========================================
+
 const createSubscriptionPlanByAdmin = async (req, res) => {
     try {
         const {
@@ -75,6 +516,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
                     ? Boolean(parsedBenefits.unlimitedCodAccess)
                     : true,
                 freeDoctorAppointmentsCount: Number(parsedBenefits.freeDoctorAppointmentsCount || 0),
+                freeClinicOOPDVisitCount: Number(parsedBenefits.freeClinicOOPDVisitCount || 0),
                 freeLabDeliveriesCount: Number(parsedBenefits.freeLabDeliveriesCount || 0),
                 freePharmacyDeliveriesCount: Number(parsedBenefits.freePharmacyDeliveriesCount || 0),
                 freeAmbulanceTripsCount: Number(parsedBenefits.freeAmbulanceTripsCount || 0)
@@ -96,7 +538,6 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
     }
 };
 
-// 2. GET ALL SUBSCRIPTION PLANS (Admin View)
 const getAllSubscriptionPlansByAdmin = async (req, res) => {
     try {
         const { categoryId, isActive } = req.query;
@@ -116,7 +557,6 @@ const getAllSubscriptionPlansByAdmin = async (req, res) => {
     }
 };
 
-// 3. UPDATE SUBSCRIPTION PLAN
 const updateSubscriptionPlanByAdmin = async (req, res) => {
     try {
         const { id } = req.params;
@@ -188,6 +628,9 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
                 freeDoctorAppointmentsCount: parsedBenefits.freeDoctorAppointmentsCount !== undefined
                     ? Number(parsedBenefits.freeDoctorAppointmentsCount)
                     : (currentBenefits.freeDoctorAppointmentsCount || 0),
+                freeClinicOOPDVisitCount: parsedBenefits.freeClinicOOPDVisitCount !== undefined
+                    ? Number(parsedBenefits.freeClinicOOPDVisitCount)
+                    : (currentBenefits.freeClinicOOPDVisitCount || 0),
                 freeLabDeliveriesCount: parsedBenefits.freeLabDeliveriesCount !== undefined
                     ? Number(parsedBenefits.freeLabDeliveriesCount)
                     : (currentBenefits.freeLabDeliveriesCount || 0),
@@ -214,7 +657,6 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
     }
 };
 
-// 4. TOGGLE ACTIVE / INACTIVE STATUS
 const toggleSubscriptionPlanStatusByAdmin = async (req, res) => {
     try {
         const { id } = req.params;
@@ -250,7 +692,6 @@ const toggleSubscriptionPlanStatusByAdmin = async (req, res) => {
     }
 };
 
-// 5. DELETE PLAN
 const deleteSubscriptionPlanByAdmin = async (req, res) => {
     try {
         const { id } = req.params;
@@ -265,52 +706,25 @@ const deleteSubscriptionPlanByAdmin = async (req, res) => {
     }
 };
 
-// 6. PUBLIC: GET SUBSCRIPTION CATEGORIES
-// Endpoint: GET /admin/subscriptions/categories
-const getSubscriptionCategories = async (req, res) => {
-    try {
-        const { isActive, isDiseaseSpecific, search, all } = req.query;
-
-        const filter = {};
-
-        // Default: Sirf active categories return karega (Admin ?all=true ya ?isActive=false bhej sakta hai)
-        if (all !== 'true') {
-            if (isActive !== undefined) {
-                filter.isActive = isActive === 'true';
-            } else {
-                filter.isActive = true;
-            }
-        }
-
-        if (isDiseaseSpecific !== undefined) {
-            filter.isDiseaseSpecific = isDiseaseSpecific === 'true';
-        }
-
-        if (search && String(search).trim() !== '') {
-            filter.name = { $regex: String(search).trim(), $options: 'i' };
-        }
-
-        const categories = await SubscriptionCategory.find(filter)
-            .sort({ displayOrder: 1, createdAt: -1 })
-            .lean();
-
-        return res.status(200).json({
-            success: true,
-            count: categories.length,
-            data: categories
-        });
-    } catch (error) {
-        return res.status(500).json({
-            success: false,
-            message: error.message
-        });
-    }
-};
 module.exports = {
+    // Category CRUD
+    createSubscriptionCategoryByAdmin,
+    getSubscriptionCategories,
+    updateSubscriptionCategoryByAdmin,
+    toggleSubscriptionCategoryStatusByAdmin,
+    deleteSubscriptionCategoryByAdmin,
+
+    // Disease CRUD
+    createSubscriptionDiseaseByAdmin,
+    getSubscriptionDiseases,
+    updateSubscriptionDiseaseByAdmin,
+    toggleSubscriptionDiseaseStatusByAdmin,
+    deleteSubscriptionDiseaseByAdmin,
+
+    // Plan CRUD
     createSubscriptionPlanByAdmin,
     getAllSubscriptionPlansByAdmin,
     updateSubscriptionPlanByAdmin,
     toggleSubscriptionPlanStatusByAdmin,
-    deleteSubscriptionPlanByAdmin,
-    getSubscriptionCategories
+    deleteSubscriptionPlanByAdmin
 };

@@ -1,4 +1,3 @@
-// controllers/user/others/SubscriptionController.js
 const mongoose = require('mongoose');
 const moment = require('moment');
 const SubscriptionPlan = require('../../../models/SubscriptionPlan');
@@ -9,7 +8,6 @@ const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment
 // 1. GET ALL ACTIVE PLANS
 const getPlans = async (req, res) => {
     try {
-        // 🔴 CHANGED: Support categoryId, diseaseId, and legacy ?type= (matched against Category name/slug)
         const { categoryId, diseaseId, type } = req.query;
         const query = { isActive: true };
 
@@ -35,7 +33,6 @@ const getPlans = async (req, res) => {
             query.diseaseIds = diseaseId;
         }
 
-        // ✅ ADDED: Populate categoryId and diseaseIds for frontend display
         const plans = await SubscriptionPlan.find(query)
             .populate('categoryId', 'name slug isDiseaseSpecific iconImage')
             .populate('diseaseIds', 'name slug iconImage')
@@ -55,10 +52,7 @@ const purchaseSubscription = async (req, res) => {
         const userId = req.user.id;
 
         if (!planId || !mongoose.Types.ObjectId.isValid(planId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Valid planId is required."
-            });
+            return res.status(400).json({ success: false, message: "Valid planId is required." });
         }
 
         const plan = await SubscriptionPlan.findById(planId)
@@ -66,13 +60,9 @@ const purchaseSubscription = async (req, res) => {
             .populate('diseaseIds', 'name slug');
 
         if (!plan || !plan.isActive) {
-            return res.status(404).json({
-                success: false,
-                message: "Subscription plan not found or inactive."
-            });
+            return res.status(404).json({ success: false, message: "Subscription plan not found or inactive." });
         }
 
-        // Check if user already has an active non-expired subscription
         const existingActive = await UserSubscription.findOne({
             userId,
             status: 'Active',
@@ -89,15 +79,14 @@ const purchaseSubscription = async (req, res) => {
         const startDate = new Date();
         const endDate = moment(startDate).add(plan.validityInDays, 'days').toDate();
 
-        // Synced benefits (Without Nurse)
         const mappedBenefits = {
             freeDoctorAppointmentsCount: Number(plan.benefits?.freeDoctorAppointmentsCount || 0),
+            freeClinicOOPDVisitCount: Number(plan.benefits?.freeClinicOOPDVisitCount || 0),
             freeLabDeliveriesCount: Number(plan.benefits?.freeLabDeliveriesCount || 0),
             freePharmacyDeliveriesCount: Number(plan.benefits?.freePharmacyDeliveriesCount || 0),
             freeAmbulanceTripsCount: Number(plan.benefits?.freeAmbulanceTripsCount || 0)
         };
 
-        // Handle Free Plan (price <= 0) directly without Razorpay
         if (Number(plan.price) <= 0) {
             const freeSubscription = await UserSubscription.create({
                 userId,
@@ -133,10 +122,10 @@ const purchaseSubscription = async (req, res) => {
             razorpayOrderId: rzpOrder.id
         });
 
-        return res.status(201).json({
+        res.status(201).json({
             success: true,
             key_id: process.env.RAZORPAY_KEY_ID,
-            amount: rzpOrder.amount, // in paise
+            amount: rzpOrder.amount,
             razorpayOrderId: rzpOrder.id,
             subscriptionId: draftSubscription._id,
             planDetails: {
@@ -151,7 +140,7 @@ const purchaseSubscription = async (req, res) => {
         });
 
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        res.status(500).json({ success: false, message: error.message });
     }
 };
 
@@ -159,7 +148,6 @@ const purchaseSubscription = async (req, res) => {
 const verifySubscriptionPayment = async (req, res) => {
     try {
         const userId = req.user.id;
-        // 🔴 CHANGED: Support both camelCase & snake_case Razorpay keys
         const subscriptionId = req.body.subscriptionId;
         const razorpayOrderId = req.body.razorpayOrderId || req.body.razorpay_order_id;
         const razorpayPaymentId = req.body.razorpayPaymentId || req.body.razorpay_payment_id;
@@ -173,7 +161,6 @@ const verifySubscriptionPayment = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid subscriptionId format." });
         }
 
-        // ✅ ADDED: Verify ownership, orderId match, and prevent duplicate activation
         const existingSub = await UserSubscription.findOne({ _id: subscriptionId, userId })
             .populate('planId');
 
@@ -208,7 +195,6 @@ const verifySubscriptionPayment = async (req, res) => {
             };
         }
 
-        // ✅ ADDED: Set fresh startDate & endDate from exact activation time
         const startDate = new Date();
         const validityDays = Number(existingSub.planId?.validityInDays || 30);
         const endDate = moment(startDate).add(validityDays, 'days').toDate();

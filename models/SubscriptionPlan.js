@@ -6,7 +6,6 @@ const subscriptionPlanSchema = new mongoose.Schema({
         ref: 'SubscriptionCategory',
         required: [true, "Category reference is required"]
     },
-    // 🩺 Supports MULTIPLE diseases under one plan
     diseaseIds: [{
         type: mongoose.Schema.Types.ObjectId,
         ref: 'SubscriptionDisease'
@@ -33,10 +32,10 @@ const subscriptionPlanSchema = new mongoose.Schema({
     features: [{ type: String }],
     termsAndConditions: { type: String, default: "" },
 
-    // 🎁 System Enforced Benefits & COD Guarantee (Without Nurse)
     benefits: {
         unlimitedCodAccess: { type: Boolean, default: true },
         freeDoctorAppointmentsCount: { type: Number, default: 0 },
+        freeClinicOOPDVisitCount: { type: Number, default: 0 },
         freeLabDeliveriesCount: { type: Number, default: 0 },
         freePharmacyDeliveriesCount: { type: Number, default: 0 },
         freeAmbulanceTripsCount: { type: Number, default: 0 }
