@@ -13,12 +13,13 @@ const userSubscriptionSchema = new mongoose.Schema({
         default: 'Pending'
     },
 
-    // Tracker for consumed/remaining system benefits (Without Nurse)
     remainingBenefits: {
         freeDoctorAppointmentsCount: { type: Number, default: 0 },
+        freeClinicOOPDVisitCount: { type: Number, default: 0 },
         freeLabDeliveriesCount: { type: Number, default: 0 },
         freePharmacyDeliveriesCount: { type: Number, default: 0 },
-        freeAmbulanceTripsCount: { type: Number, default: 0 }
+        freeAmbulanceTripsCount: { type: Number, default: 0 },
+        freeDiabetecCoachCount: { type: Number, default: 0 }
     },
 
     paymentStatus: {

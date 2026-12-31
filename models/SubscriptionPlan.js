@@ -17,6 +17,11 @@ const subscriptionPlanSchema = new mongoose.Schema({
         trim: true
     },
 
+    planImage: {
+        type: String,
+        default: null
+    },
+
     validityInDays: {
         type: Number,
         required: [true, "Validity in days is required"]
@@ -38,7 +43,8 @@ const subscriptionPlanSchema = new mongoose.Schema({
         freeClinicOOPDVisitCount: { type: Number, default: 0 },
         freeLabDeliveriesCount: { type: Number, default: 0 },
         freePharmacyDeliveriesCount: { type: Number, default: 0 },
-        freeAmbulanceTripsCount: { type: Number, default: 0 }
+        freeAmbulanceTripsCount: { type: Number, default: 0 },
+        freeDiabetecCoachCount: { type: Number, default: 0 }
     },
 
     isActive: { type: Boolean, default: true }

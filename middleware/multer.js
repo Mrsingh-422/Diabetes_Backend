@@ -1291,6 +1291,23 @@ const diabetesCoachUpload = multer({
     fileFilter: docFileFilter,
     limits: { fileSize: 5 * 1024 * 1024 } // 5MB Limit
 }).single('profileImage'); // Key: 'profileImage'
+// ==========================================
+// 57. SUBSCRIPTION PLAN IMAGE UPLOAD
+// ==========================================
+const subscriptionPlanDir = 'public/uploads/subscriptions';
+ensureDir(subscriptionPlanDir);
+
+const subscriptionPlanUpload = multer({
+    storage: multer.diskStorage({
+        destination: (req, file, cb) => cb(null, subscriptionPlanDir),
+        filename: (req, file, cb) => {
+            const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+            cb(null, `sub-plan-${uniqueSuffix}${path.extname(file.originalname)}`);
+        }
+    }),
+    fileFilter: docFileFilter,
+    limits: { fileSize: 5 * 1024 * 1024 }
+}).single('planImage'); // Key: 'planImage'
 
 module.exports = {
     clinicUploads,
@@ -1343,6 +1360,7 @@ module.exports = {
     docPrescriptionUpload, hospitalPrescriptionUploads, hospitalDischargeFieldsUpload, blogUploads,
     videoUploads, videoUpdateUploads, footerUploads, aboutUsUploads,
     foodDocUploads, foodServiceImageUpload, bannerUploadParser, foodAddonImageUpload, clinicDoctorUploads,doctorApptReportUpload,
-    foodHealthyPlanUploads,smoothieDrinkUploads,cgmDeviceUploads,cgmAddonImageUpload,diabetesCoachUpload
+    foodHealthyPlanUploads,smoothieDrinkUploads,cgmDeviceUploads,cgmAddonImageUpload,diabetesCoachUpload,
+    subscriptionPlanUpload
 
 };  

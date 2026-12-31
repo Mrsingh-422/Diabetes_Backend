@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const SubscriptionPlan = require('../../../models/SubscriptionPlan');
 const SubscriptionCategory = require('../../../models/SubscriptionCategory');
 const SubscriptionDisease = require('../../../models/SubscriptionDisease');
+const { deleteFile } = require('../../../utils/fileHandler');
 
 const makeSlug = (str) =>
     String(str)
@@ -10,13 +11,51 @@ const makeSlug = (str) =>
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '');
 
+const safeParseJson = (val, fallback) => {
+    if (val === undefined || val === null || val === '') return fallback;
+    if (typeof val === 'object') return val;
+    if (typeof val === 'string') {
+        try {
+            return JSON.parse(val);
+        } catch (e) {
+            return fallback;
+        }
+    }
+    return fallback;
+};
+
+const parseFeaturesArray = (val) => {
+    if (Array.isArray(val)) return val.map(f => String(f).trim()).filter(Boolean);
+    if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (!trimmed) return [];
+        if (trimmed.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (Array.isArray(parsed)) return parsed.map(f => String(f).trim()).filter(Boolean);
+            } catch (e) {}
+        }
+        return trimmed.split(',').map(f => f.trim()).filter(Boolean);
+    }
+    return [];
+};
+
+const removeLocalPlanImage = (imagePath) => {
+    if (!imagePath || typeof imagePath !== 'string') return;
+    if (imagePath.startsWith('/uploads/')) {
+        deleteFile(`public${imagePath}`);
+    } else {
+        deleteFile(imagePath);
+    }
+};
+
 // ==========================================
-// 1. SUBSCRIPTION CATEGORY CRUD
+// 1. SUBSCRIPTION CATEGORY CRUD (Sirf name, description, isActive)
 // ==========================================
 
 const createSubscriptionCategoryByAdmin = async (req, res) => {
     try {
-        const { name, description, iconImage, isDiseaseSpecific, displayOrder, isActive } = req.body;
+        const { name, description, isActive } = req.body;
 
         if (!name || String(name).trim() === '') {
             return res.status(400).json({ success: false, message: "Category name is required." });
@@ -30,11 +69,7 @@ const createSubscriptionCategoryByAdmin = async (req, res) => {
 
         const newCategory = await SubscriptionCategory.create({
             name: cleanName,
-            slug: makeSlug(cleanName),
             description: description || "",
-            iconImage: iconImage || null,
-            isDiseaseSpecific: isDiseaseSpecific !== undefined ? Boolean(isDiseaseSpecific === true || isDiseaseSpecific === 'true') : false,
-            displayOrder: displayOrder !== undefined ? Number(displayOrder) : 0,
             isActive: isActive !== undefined ? Boolean(isActive === true || isActive === 'true') : true
         });
 
@@ -53,7 +88,7 @@ const createSubscriptionCategoryByAdmin = async (req, res) => {
 
 const getSubscriptionCategories = async (req, res) => {
     try {
-        const { isActive, isDiseaseSpecific, search, all } = req.query;
+        const { isActive, search, all } = req.query;
         const filter = {};
 
         if (all !== 'true') {
@@ -64,16 +99,13 @@ const getSubscriptionCategories = async (req, res) => {
             }
         }
 
-        if (isDiseaseSpecific !== undefined) {
-            filter.isDiseaseSpecific = isDiseaseSpecific === 'true';
-        }
-
         if (search && String(search).trim() !== '') {
             filter.name = { $regex: String(search).trim(), $options: 'i' };
         }
 
         const categories = await SubscriptionCategory.find(filter)
-            .sort({ displayOrder: 1, createdAt: -1 })
+            .select('name description isActive createdAt updatedAt')
+            .sort({ createdAt: -1 })
             .lean();
 
         return res.status(200).json({
@@ -93,7 +125,7 @@ const updateSubscriptionCategoryByAdmin = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid Category ID format." });
         }
 
-        const { name, description, iconImage, isDiseaseSpecific, displayOrder, isActive } = req.body;
+        const { name, description, isActive } = req.body;
         const updateData = {};
 
         if (name !== undefined) {
@@ -109,20 +141,16 @@ const updateSubscriptionCategoryByAdmin = async (req, res) => {
                 return res.status(400).json({ success: false, message: `Category '${cleanName}' already exists.` });
             }
             updateData.name = cleanName;
-            updateData.slug = makeSlug(cleanName);
         }
 
         if (description !== undefined) updateData.description = description;
-        if (iconImage !== undefined) updateData.iconImage = iconImage;
-        if (isDiseaseSpecific !== undefined) updateData.isDiseaseSpecific = Boolean(isDiseaseSpecific === true || isDiseaseSpecific === 'true');
-        if (displayOrder !== undefined) updateData.displayOrder = Number(displayOrder);
         if (isActive !== undefined) updateData.isActive = Boolean(isActive === true || isActive === 'true');
 
         const updatedCategory = await SubscriptionCategory.findByIdAndUpdate(
             id,
             { $set: updateData },
             { new: true }
-        );
+        ).select('name description isActive createdAt updatedAt');
 
         if (!updatedCategory) {
             return res.status(404).json({ success: false, message: "Subscription category not found." });
@@ -254,7 +282,7 @@ const createSubscriptionDiseaseByAdmin = async (req, res) => {
         });
 
         const populated = await SubscriptionDisease.findById(newDisease._id)
-            .populate('categoryId', 'name slug isDiseaseSpecific');
+            .populate('categoryId', 'name description');
 
         return res.status(201).json({
             success: true,
@@ -294,7 +322,7 @@ const getSubscriptionDiseases = async (req, res) => {
         }
 
         const diseases = await SubscriptionDisease.find(filter)
-            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .populate('categoryId', 'name description')
             .sort({ createdAt: -1 })
             .lean();
 
@@ -364,7 +392,7 @@ const updateSubscriptionDiseaseByAdmin = async (req, res) => {
             id,
             { $set: updateData },
             { new: true }
-        ).populate('categoryId', 'name slug isDiseaseSpecific');
+        ).populate('categoryId', 'name description');
 
         return res.status(200).json({
             success: true,
@@ -443,7 +471,7 @@ const deleteSubscriptionDiseaseByAdmin = async (req, res) => {
 };
 
 // ==========================================
-// 3. SUBSCRIPTION PLAN CRUD
+// 3. SUBSCRIPTION PLAN CRUD (With planImage + freeDiabetecCoachCount)
 // ==========================================
 
 const createSubscriptionPlanByAdmin = async (req, res) => {
@@ -452,6 +480,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
             categoryId,
             diseaseIds,
             name,
+            planImage,
             validityInDays,
             price,
             description,
@@ -462,6 +491,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
         } = req.body;
 
         if (!categoryId || !name || !validityInDays || price === undefined) {
+            if (req.file) deleteFile(req.file.path);
             return res.status(400).json({
                 success: false,
                 message: "categoryId, name, validityInDays, and price are required."
@@ -469,28 +499,29 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
         }
 
         if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+            if (req.file) deleteFile(req.file.path);
             return res.status(400).json({ success: false, message: "Invalid categoryId format." });
         }
 
         const categoryExists = await SubscriptionCategory.findById(categoryId).lean();
         if (!categoryExists) {
+            if (req.file) deleteFile(req.file.path);
             return res.status(404).json({ success: false, message: "Subscription category not found." });
         }
 
         let parsedDiseaseIds = [];
-        if (diseaseIds !== undefined && diseaseIds !== null) {
-            const rawIds = typeof diseaseIds === 'string' ? JSON.parse(diseaseIds) : diseaseIds;
-            if (Array.isArray(rawIds)) {
-                parsedDiseaseIds = rawIds.filter(id => mongoose.Types.ObjectId.isValid(id));
-            }
+        const rawIds = safeParseJson(diseaseIds, []);
+        if (Array.isArray(rawIds)) {
+            parsedDiseaseIds = rawIds.filter(id => mongoose.Types.ObjectId.isValid(id));
         }
 
-        if (categoryExists.isDiseaseSpecific && parsedDiseaseIds.length > 0) {
+        if (parsedDiseaseIds.length > 0) {
             const validDiseaseCount = await SubscriptionDisease.countDocuments({
                 _id: { $in: parsedDiseaseIds },
                 categoryId
             });
             if (validDiseaseCount !== parsedDiseaseIds.length) {
+                if (req.file) deleteFile(req.file.path);
                 return res.status(400).json({
                     success: false,
                     message: "One or more diseaseIds are invalid or do not belong to the selected category."
@@ -498,34 +529,38 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
             }
         }
 
-        const parsedBenefits = typeof benefits === 'string' ? JSON.parse(benefits) : (benefits || {});
+        const parsedBenefits = safeParseJson(benefits, {});
+
+        const resolvedPlanImage = req.file
+            ? `/uploads/subscriptions/${req.file.filename}`
+            : (planImage ? String(planImage).trim() : null);
 
         const newPlan = await SubscriptionPlan.create({
             categoryId,
-            diseaseIds: categoryExists.isDiseaseSpecific ? parsedDiseaseIds : [],
+            diseaseIds: parsedDiseaseIds,
             name: String(name).trim(),
+            planImage: resolvedPlanImage,
             validityInDays: Number(validityInDays),
             price: Number(price),
             description: description || "",
             termsAndConditions: termsAndConditions || "",
-            features: Array.isArray(features)
-                ? features
-                : (features ? String(features).split(',').map(f => f.trim()).filter(Boolean) : []),
+            features: parseFeaturesArray(features),
             benefits: {
                 unlimitedCodAccess: parsedBenefits.unlimitedCodAccess !== undefined
-                    ? Boolean(parsedBenefits.unlimitedCodAccess)
+                    ? (parsedBenefits.unlimitedCodAccess === true || parsedBenefits.unlimitedCodAccess === 'true')
                     : true,
                 freeDoctorAppointmentsCount: Number(parsedBenefits.freeDoctorAppointmentsCount || 0),
                 freeClinicOOPDVisitCount: Number(parsedBenefits.freeClinicOOPDVisitCount || 0),
                 freeLabDeliveriesCount: Number(parsedBenefits.freeLabDeliveriesCount || 0),
                 freePharmacyDeliveriesCount: Number(parsedBenefits.freePharmacyDeliveriesCount || 0),
-                freeAmbulanceTripsCount: Number(parsedBenefits.freeAmbulanceTripsCount || 0)
+                freeAmbulanceTripsCount: Number(parsedBenefits.freeAmbulanceTripsCount || 0),
+                freeDiabetecCoachCount: Number(parsedBenefits.freeDiabetecCoachCount || 0)
             },
-            isActive: isActive !== undefined ? Boolean(isActive) : true
+            isActive: isActive !== undefined ? Boolean(isActive === true || isActive === 'true') : true
         });
 
         const populatedPlan = await SubscriptionPlan.findById(newPlan._id)
-            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .populate('categoryId', 'name description')
             .populate('diseaseIds', 'name slug');
 
         res.status(201).json({
@@ -534,6 +569,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
             data: populatedPlan
         });
     } catch (error) {
+        if (req.file) deleteFile(req.file.path);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -546,7 +582,7 @@ const getAllSubscriptionPlansByAdmin = async (req, res) => {
         if (isActive !== undefined) filter.isActive = isActive === 'true';
 
         const plans = await SubscriptionPlan.find(filter)
-            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .populate('categoryId', 'name description')
             .populate('diseaseIds', 'name slug')
             .sort({ createdAt: -1 })
             .lean();
@@ -561,11 +597,13 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
     try {
         const { id } = req.params;
         if (!mongoose.Types.ObjectId.isValid(id)) {
+            if (req.file) deleteFile(req.file.path);
             return res.status(400).json({ success: false, message: "Invalid Plan ID format." });
         }
 
         const existingPlan = await SubscriptionPlan.findById(id);
         if (!existingPlan) {
+            if (req.file) deleteFile(req.file.path);
             return res.status(404).json({ success: false, message: "Subscription plan not found." });
         }
 
@@ -573,6 +611,7 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
             categoryId,
             diseaseIds,
             name,
+            planImage,
             validityInDays,
             price,
             description,
@@ -586,23 +625,29 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
 
         if (categoryId !== undefined) {
             if (!mongoose.Types.ObjectId.isValid(categoryId)) {
+                if (req.file) deleteFile(req.file.path);
                 return res.status(400).json({ success: false, message: "Invalid categoryId format." });
             }
             const cat = await SubscriptionCategory.findById(categoryId).lean();
             if (!cat) {
+                if (req.file) deleteFile(req.file.path);
                 return res.status(404).json({ success: false, message: "Subscription category not found." });
             }
             updateData.categoryId = categoryId;
-            if (!cat.isDiseaseSpecific) {
-                updateData.diseaseIds = [];
-            }
         }
 
         if (diseaseIds !== undefined) {
-            const rawIds = typeof diseaseIds === 'string' ? JSON.parse(diseaseIds) : diseaseIds;
+            const rawIds = safeParseJson(diseaseIds, []);
             updateData.diseaseIds = Array.isArray(rawIds)
                 ? rawIds.filter(dId => mongoose.Types.ObjectId.isValid(dId))
                 : [];
+        }
+
+        if (req.file) {
+            if (existingPlan.planImage) removeLocalPlanImage(existingPlan.planImage);
+            updateData.planImage = `/uploads/subscriptions/${req.file.filename}`;
+        } else if (planImage !== undefined) {
+            updateData.planImage = planImage || null;
         }
 
         if (name !== undefined) updateData.name = String(name).trim();
@@ -610,20 +655,18 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
         if (price !== undefined) updateData.price = Number(price);
         if (description !== undefined) updateData.description = description;
         if (termsAndConditions !== undefined) updateData.termsAndConditions = termsAndConditions;
-        if (isActive !== undefined) updateData.isActive = Boolean(isActive);
+        if (isActive !== undefined) updateData.isActive = Boolean(isActive === true || isActive === 'true');
 
         if (features !== undefined) {
-            updateData.features = Array.isArray(features)
-                ? features
-                : String(features).split(',').map(f => f.trim()).filter(Boolean);
+            updateData.features = parseFeaturesArray(features);
         }
 
         if (benefits !== undefined) {
-            const parsedBenefits = typeof benefits === 'string' ? JSON.parse(benefits) : benefits;
+            const parsedBenefits = safeParseJson(benefits, {});
             const currentBenefits = existingPlan.benefits?.toObject ? existingPlan.benefits.toObject() : (existingPlan.benefits || {});
             updateData.benefits = {
                 unlimitedCodAccess: parsedBenefits.unlimitedCodAccess !== undefined
-                    ? Boolean(parsedBenefits.unlimitedCodAccess)
+                    ? (parsedBenefits.unlimitedCodAccess === true || parsedBenefits.unlimitedCodAccess === 'true')
                     : (currentBenefits.unlimitedCodAccess ?? true),
                 freeDoctorAppointmentsCount: parsedBenefits.freeDoctorAppointmentsCount !== undefined
                     ? Number(parsedBenefits.freeDoctorAppointmentsCount)
@@ -639,7 +682,10 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
                     : (currentBenefits.freePharmacyDeliveriesCount || 0),
                 freeAmbulanceTripsCount: parsedBenefits.freeAmbulanceTripsCount !== undefined
                     ? Number(parsedBenefits.freeAmbulanceTripsCount)
-                    : (currentBenefits.freeAmbulanceTripsCount || 0)
+                    : (currentBenefits.freeAmbulanceTripsCount || 0),
+                freeDiabetecCoachCount: parsedBenefits.freeDiabetecCoachCount !== undefined
+                    ? Number(parsedBenefits.freeDiabetecCoachCount)
+                    : (currentBenefits.freeDiabetecCoachCount || 0)
             };
         }
 
@@ -648,11 +694,12 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
             { $set: updateData },
             { new: true }
         )
-            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .populate('categoryId', 'name description')
             .populate('diseaseIds', 'name slug');
 
         res.json({ success: true, message: "Subscription plan updated.", data: updatedPlan });
     } catch (error) {
+        if (req.file) deleteFile(req.file.path);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -700,6 +747,11 @@ const deleteSubscriptionPlanByAdmin = async (req, res) => {
         }
         const deletedPlan = await SubscriptionPlan.findByIdAndDelete(id);
         if (!deletedPlan) return res.status(404).json({ success: false, message: "Plan not found." });
+
+        if (deletedPlan.planImage) {
+            removeLocalPlanImage(deletedPlan.planImage);
+        }
+
         res.json({ success: true, message: "Plan deleted successfully." });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -707,21 +759,18 @@ const deleteSubscriptionPlanByAdmin = async (req, res) => {
 };
 
 module.exports = {
-    // Category CRUD
     createSubscriptionCategoryByAdmin,
     getSubscriptionCategories,
     updateSubscriptionCategoryByAdmin,
     toggleSubscriptionCategoryStatusByAdmin,
     deleteSubscriptionCategoryByAdmin,
 
-    // Disease CRUD
     createSubscriptionDiseaseByAdmin,
     getSubscriptionDiseases,
     updateSubscriptionDiseaseByAdmin,
     toggleSubscriptionDiseaseStatusByAdmin,
     deleteSubscriptionDiseaseByAdmin,
 
-    // Plan CRUD
     createSubscriptionPlanByAdmin,
     getAllSubscriptionPlansByAdmin,
     updateSubscriptionPlanByAdmin,

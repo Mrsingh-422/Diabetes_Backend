@@ -16,10 +16,7 @@ const getPlans = async (req, res) => {
         } else if (type && String(type).trim() !== '') {
             const cleanType = String(type).trim();
             const matchedCat = await SubscriptionCategory.findOne({
-                $or: [
-                    { name: new RegExp(`^${cleanType}$`, 'i') },
-                    { slug: cleanType.toLowerCase() }
-                ],
+                name: new RegExp(`^${cleanType}$`, 'i'),
                 isActive: true
             }).select('_id').lean();
 
@@ -34,7 +31,7 @@ const getPlans = async (req, res) => {
         }
 
         const plans = await SubscriptionPlan.find(query)
-            .populate('categoryId', 'name slug isDiseaseSpecific iconImage')
+            .populate('categoryId', 'name description')
             .populate('diseaseIds', 'name slug iconImage')
             .sort({ price: 1 })
             .lean();
@@ -56,7 +53,7 @@ const purchaseSubscription = async (req, res) => {
         }
 
         const plan = await SubscriptionPlan.findById(planId)
-            .populate('categoryId', 'name slug isDiseaseSpecific')
+            .populate('categoryId', 'name description')
             .populate('diseaseIds', 'name slug');
 
         if (!plan || !plan.isActive) {
@@ -84,7 +81,8 @@ const purchaseSubscription = async (req, res) => {
             freeClinicOOPDVisitCount: Number(plan.benefits?.freeClinicOOPDVisitCount || 0),
             freeLabDeliveriesCount: Number(plan.benefits?.freeLabDeliveriesCount || 0),
             freePharmacyDeliveriesCount: Number(plan.benefits?.freePharmacyDeliveriesCount || 0),
-            freeAmbulanceTripsCount: Number(plan.benefits?.freeAmbulanceTripsCount || 0)
+            freeAmbulanceTripsCount: Number(plan.benefits?.freeAmbulanceTripsCount || 0),
+            freeDiabetecCoachCount: Number(plan.benefits?.freeDiabetecCoachCount || 0)
         };
 
         if (Number(plan.price) <= 0) {
@@ -130,6 +128,7 @@ const purchaseSubscription = async (req, res) => {
             subscriptionId: draftSubscription._id,
             planDetails: {
                 name: plan.name,
+                planImage: plan.planImage || null,
                 category: plan.categoryId || null,
                 diseases: plan.diseaseIds || [],
                 price: plan.price,
@@ -216,7 +215,7 @@ const verifySubscriptionPayment = async (req, res) => {
         ).populate({
             path: 'planId',
             populate: [
-                { path: 'categoryId', select: 'name slug isDiseaseSpecific' },
+                { path: 'categoryId', select: 'name description' },
                 { path: 'diseaseIds', select: 'name slug' }
             ]
         });
@@ -242,7 +241,7 @@ const getMyActiveSubscription = async (req, res) => {
         }).populate({
             path: 'planId',
             populate: [
-                { path: 'categoryId', select: 'name slug isDiseaseSpecific iconImage' },
+                { path: 'categoryId', select: 'name description' },
                 { path: 'diseaseIds', select: 'name slug iconImage' }
             ]
         });

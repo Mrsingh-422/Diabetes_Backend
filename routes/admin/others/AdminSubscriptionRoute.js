@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect, checkRoleAccess } = require('../../../middleware/authMiddleware');
+const { subscriptionPlanUpload } = require('../../../middleware/multer');
 const {
     createSubscriptionCategoryByAdmin,
     getSubscriptionCategories,
@@ -39,10 +40,10 @@ router.put('/diseases/update/:id', protect('admin'), checkRoleAccess(15), update
 router.patch('/diseases/toggle-status/:id', protect('admin'), checkRoleAccess(15), toggleSubscriptionDiseaseStatusByAdmin);
 router.delete('/diseases/delete/:id', protect('admin'), checkRoleAccess(15), deleteSubscriptionDiseaseByAdmin);
 
-// --- Admin Plan CRUD ---
-router.post('/create', protect('admin'), checkRoleAccess(15), createSubscriptionPlanByAdmin);
+// --- Admin Plan CRUD (With planImage Upload) ---
+router.post('/create', protect('admin'), checkRoleAccess(15), subscriptionPlanUpload, createSubscriptionPlanByAdmin);
 router.get('/list', protect('admin'), checkRoleAccess(15), getAllSubscriptionPlansByAdmin);
-router.put('/update/:id', protect('admin'), checkRoleAccess(15), updateSubscriptionPlanByAdmin);
+router.put('/update/:id', protect('admin'), checkRoleAccess(15), subscriptionPlanUpload, updateSubscriptionPlanByAdmin);
 router.patch('/toggle-status/:id', protect('admin'), checkRoleAccess(15), toggleSubscriptionPlanStatusByAdmin);
 router.delete('/delete/:id', protect('admin'), checkRoleAccess(15), deleteSubscriptionPlanByAdmin);
 
