@@ -89,6 +89,14 @@ const appointmentSchema = new mongoose.Schema({
         couponCode: { type: String },
         discountValue: { type: Number }
     },
+    subscriptionDetails: {
+        isSubscriptionApplied: { type: Boolean, default: false },
+        userSubscriptionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserSubscription', default: null },
+        planName: { type: String, default: "" },
+        freeClinicOpdQuotaUsed: { type: Boolean, default: false },
+        discountPercent: { type: Number, default: 0 },
+        discountAmount: { type: Number, default: 0 }
+    },
     insuranceDetails: {
         hasInsurance: { type: Boolean, default: false },
         insuranceNumber: { type: String, default: "" },

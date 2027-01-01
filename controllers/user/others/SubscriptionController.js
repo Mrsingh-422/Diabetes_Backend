@@ -85,6 +85,18 @@ const purchaseSubscription = async (req, res) => {
             freeDiabetecCoachCount: Number(plan.benefits?.freeDiabetecCoachCount || 0)
         };
 
+        // ✅ ADDED: Snapshot service-wise percentage discounts
+        const mappedDiscounts = {
+            doctorAppointment: Number(plan.discountPercentages?.doctorAppointment || 0),
+            clinicOpd: Number(plan.discountPercentages?.clinicOpd || 0),
+            labTest: Number(plan.discountPercentages?.labTest || 0),
+            labDelivery: Number(plan.discountPercentages?.labDelivery || 0),
+            pharmacy: Number(plan.discountPercentages?.pharmacy || 0),
+            food: Number(plan.discountPercentages?.food || 0),
+            ambulance: Number(plan.discountPercentages?.ambulance || 0),
+            diabeticCoach: Number(plan.discountPercentages?.diabeticCoach || 0)
+        };
+
         if (Number(plan.price) <= 0) {
             const freeSubscription = await UserSubscription.create({
                 userId,
@@ -92,6 +104,7 @@ const purchaseSubscription = async (req, res) => {
                 startDate,
                 endDate,
                 remainingBenefits: mappedBenefits,
+                discountPercentages: mappedDiscounts,
                 status: 'Active',
                 paymentStatus: 'Paid',
                 razorpayOrderId: `FREE-${Date.now().toString().slice(-6)}`
@@ -115,6 +128,7 @@ const purchaseSubscription = async (req, res) => {
             startDate,
             endDate,
             remainingBenefits: mappedBenefits,
+            discountPercentages: mappedDiscounts,
             status: 'Pending',
             paymentStatus: 'Pending',
             razorpayOrderId: rzpOrder.id
@@ -134,6 +148,7 @@ const purchaseSubscription = async (req, res) => {
                 price: plan.price,
                 validityInDays: plan.validityInDays,
                 unlimitedCodAccess: plan.benefits?.unlimitedCodAccess ?? true,
+                discountPercentages: mappedDiscounts,
                 termsAndConditions: plan.termsAndConditions
             }
         });

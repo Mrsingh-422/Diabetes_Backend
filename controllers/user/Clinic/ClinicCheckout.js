@@ -16,6 +16,11 @@ const {
     verifyRazorpaySignature,
     fetchAndMapRazorpayPayment
 } = require('../../../utils/razorpay');
+const {
+    checkAndApplyBenefit,
+    checkAndApplyServiceDiscount,
+    deductBenefitCount
+} = require('../../../utils/subscriptionBenefitHelper');
 
 // ==========================================
 // 💡 HELPER: SAFE JSON STRING PARSER (FOR FORMDATA)
@@ -31,6 +36,7 @@ const parseField = (val) => {
 // 💡 HELPER: SAFE BILL CALCULATOR ENGINE
 // ==========================================
 const calculateClinicBillHelper = async ({
+    userId = null, // ✅ ADDED: Needed to check active subscription benefits
     clinicId,
     bookingType = 'OPD', // 'OPD', 'IPD', 'EMERGENCY'
     doctor = {},
@@ -111,7 +117,6 @@ const calculateClinicBillHelper = async ({
             ridePrice = Number(ambulance.ridePrice || 400);
         }
 
-        // On-Board Staff Addons
         let nurseFee = 0;
         let onBoardDocFee = 0;
 
@@ -149,7 +154,50 @@ const calculateClinicBillHelper = async ({
     // 5. Calculate Subtotal
     const subtotal = doctorFee + bedFee + ambulanceFee;
 
-    // 6. Coupon Discount Verification
+    // ✅ ADDED: 5A. SUBSCRIPTION BENEFIT & PERCENTAGE DISCOUNT FOR CLINIC OPD
+    let opdBenefit = {
+        isApplied: false,
+        hasActiveSubscription: false,
+        isBenefitExhausted: false,
+        remainingCount: 0,
+        planName: "",
+        subId: null
+    };
+    let opdDiscountInfo = {
+        hasActiveSubscription: false,
+        isDiscountApplied: false,
+        discountPercent: 0,
+        discountAmount: 0,
+        finalAmount: doctorFee,
+        subscriptionId: null,
+        planName: ""
+    };
+
+    let subscriptionDiscount = 0;
+    let freeClinicOpdQuotaApplied = false;
+    let subscriptionDiscountPercent = 0;
+
+    if (bookingType === 'OPD' && userId && doctorFee > 0) {
+        // Priority 1: Free Clinic OPD Visit Quota
+        opdBenefit = await checkAndApplyBenefit(userId, 'freeClinicOOPDVisitCount', doctorFee);
+
+        if (opdBenefit.isApplied) {
+            freeClinicOpdQuotaApplied = true;
+            subscriptionDiscount = doctorFee; // 100% Free
+            subscriptionDiscountPercent = 100;
+        } else {
+            // Priority 2: Clinic OPD Percentage Discount (clinicOpd %)
+            opdDiscountInfo = await checkAndApplyServiceDiscount(userId, 'clinicOpd', doctorFee);
+            if (opdDiscountInfo.isDiscountApplied) {
+                subscriptionDiscount = opdDiscountInfo.discountAmount;
+                subscriptionDiscountPercent = opdDiscountInfo.discountPercent;
+            }
+        }
+    }
+
+    const amountAfterSubscription = Math.max(0, subtotal - subscriptionDiscount);
+
+    // 6. Coupon Discount Verification (applied on remaining amount after subscription benefit)
     let couponDiscount = 0;
     let validCouponId = null;
 
@@ -166,12 +214,17 @@ const calculateClinicBillHelper = async ({
         });
 
         if (coupon && subtotal >= (coupon.minOrderAmount || 0)) {
-            couponDiscount = Math.min((subtotal * coupon.discountPercentage) / 100, coupon.maxDiscount);
+            couponDiscount = Math.min(
+                Math.round((amountAfterSubscription * coupon.discountPercentage) / 100),
+                coupon.maxDiscount,
+                amountAfterSubscription
+            );
             validCouponId = coupon._id;
         }
     }
 
-    const finalAmount = Math.max(0, subtotal - couponDiscount);
+    const totalDiscount = Math.round(subscriptionDiscount + couponDiscount);
+    const finalAmount = Math.max(0, Math.round(amountAfterSubscription - couponDiscount));
 
     // 7. COD Availability Check
     const codSetting = await CodConfig.findOne({ vendorType: { $in: ['Clinic', 'Doctor', 'All'] } });
@@ -187,9 +240,25 @@ const calculateClinicBillHelper = async ({
             bedFee,
             ambulanceFee,
             subtotal,
-            discountAmount: Math.round(couponDiscount),
+            subscriptionDiscount: Math.round(subscriptionDiscount),
+            subscriptionDiscountPercent,
+            couponDiscount: Math.round(couponDiscount),
+            discountAmount: totalDiscount,
             couponId: validCouponId,
-            totalPrice: Math.round(finalAmount)
+            totalPrice: finalAmount
+        },
+        subscriptionBenefit: {
+            isApplied: freeClinicOpdQuotaApplied || opdDiscountInfo.isDiscountApplied,
+            hasActiveSubscription: opdBenefit.hasActiveSubscription || opdDiscountInfo.hasActiveSubscription,
+            freeClinicOpdQuotaApplied,
+            isBenefitExhausted: opdBenefit.isBenefitExhausted,
+            remainingCount: opdBenefit.remainingCount,
+            subscriptionId: opdBenefit.subId || opdDiscountInfo.subscriptionId || null,
+            planName: opdBenefit.planName || opdDiscountInfo.planName || "",
+            benefitField: "freeClinicOOPDVisitCount",
+            discountPercent: subscriptionDiscountPercent,
+            discountAmount: Math.round(subscriptionDiscount),
+            exhaustedMessage: opdBenefit.exhaustedMessage || ""
         },
         orderRestrictions: {
             isCodAvailable
@@ -197,12 +266,12 @@ const calculateClinicBillHelper = async ({
     };
 };
 
-
 // ==========================================
 // 🧮 1. CALCULATE / PREVIEW CLINIC BILL (POST /calculate)
 // ==========================================
 const calculateClinicBill = async (req, res) => {
     try {
+        const userId = req.user.id;
         const body = req.body || {};
         const clinicId = body.clinicId;
         const bookingType = body.bookingType || 'OPD';
@@ -219,6 +288,7 @@ const calculateClinicBill = async (req, res) => {
         }
 
         const calculation = await calculateClinicBillHelper({
+            userId, // ✅ Passed userId for subscription check
             clinicId,
             bookingType,
             doctor: doctor || {},
@@ -235,6 +305,7 @@ const calculateClinicBill = async (req, res) => {
             ward: calculation.verifiedWard,
             ambulance: calculation.verifiedAmbulance,
             pricingBreakdown: calculation.pricingBreakdown,
+            subscriptionBenefit: calculation.subscriptionBenefit, // ✅ Returned to UI
             orderRestrictions: calculation.orderRestrictions
         });
 
@@ -242,6 +313,7 @@ const calculateClinicBill = async (req, res) => {
         res.status(400).json({ success: false, message: error.message });
     }
 };
+
 
 // ==========================================
 // 🏥 2. PLACE CLINIC BOOKING (POST /book - Generates OPD Token for COD/Free Bookings)
@@ -267,9 +339,9 @@ const bookClinicOrder = async (req, res) => {
         const paymentMethod = body.paymentMethod || 'Online';
 
         if (!clinicId) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Clinic ID (clinicId) is required." 
+            return res.status(400).json({
+                success: false,
+                message: "Clinic ID (clinicId) is required."
             });
         }
 
@@ -285,15 +357,16 @@ const bookClinicOrder = async (req, res) => {
 
         const selectedMode = doctor?.mode || consultationType;
         const isHomeVisit = selectedMode === 'Home Visit' || selectedMode === 'homeVisitFee' || selectedMode === 'home';
-        
+
         if (isHomeVisit && (!address || !address.phone || !address.city || !address.houseNo)) {
-            return res.status(400).json({ 
-                success: false, 
-                message: "Complete address with phone, house number, and city is mandatory for Doctor Home Visits." 
+            return res.status(400).json({
+                success: false,
+                message: "Complete address with phone, house number, and city is mandatory for Doctor Home Visits."
             });
         }
 
         const calculation = await calculateClinicBillHelper({
+            userId, // ✅ Passed userId for subscription check
             clinicId,
             bookingType,
             doctor: doctor || {},
@@ -332,6 +405,7 @@ const bookClinicOrder = async (req, res) => {
         }
 
         const userSelectedDoctorId = doctor?.doctorId || doctor?._id || calculation.verifiedDoctor?._id || null;
+        const subInfo = calculation.subscriptionBenefit;
 
         const newAppointment = await Appointment.create({
             bookingId: tempBookingId,
@@ -350,7 +424,7 @@ const bookClinicOrder = async (req, res) => {
             consultationType: isHomeVisit ? 'Home Visit' : (selectedMode === 'video' || selectedMode === 'Video Consult' || selectedMode === 'videoConsultFee' ? 'Video Consult' : 'Clinic Visit'),
             appointmentDate: appointmentDate ? new Date(appointmentDate) : (ward?.startDate ? new Date(ward.startDate) : new Date()),
             appointmentTime: appointmentTime || homeVisitDetails?.preferredTime || "10:30 AM",
-            
+
             patients: [{
                 patientName: patient?.memberName || req.user?.name || "Myself (Primary Account)",
                 patientAge: Number(patient?.age) || 30,
@@ -373,16 +447,26 @@ const bookClinicOrder = async (req, res) => {
             } : { addressType: "Home" },
 
             pricingBreakdown: {
-                baseFee: calculation.pricingBreakdown.doctorFee,
+                baseFee: Math.max(0, calculation.pricingBreakdown.doctorFee - calculation.pricingBreakdown.subscriptionDiscount),
+                originalBaseFee: calculation.pricingBreakdown.doctorFee, // ✅ Store original OPD fee before subscription
                 visitCharges: calculation.pricingBreakdown.bedFee,
                 extraCharges: calculation.pricingBreakdown.ambulanceFee,
                 discountAmount: calculation.pricingBreakdown.discountAmount,
                 subtotal: calculation.pricingBreakdown.subtotal,
-                originalBaseFee: 0,
                 cancellationFeeApplied: 0,
                 noShowFeeApplied: 0
             },
             totalAmount: totalPayable,
+
+            // ✅ ADDED: Save Subscription Benefit & Percentage Snapshot on Appointment
+            subscriptionDetails: {
+                isSubscriptionApplied: Boolean(subInfo.isApplied),
+                userSubscriptionId: subInfo.subscriptionId || null,
+                planName: subInfo.planName || "",
+                freeClinicOpdQuotaUsed: Boolean(subInfo.freeClinicOpdQuotaApplied),
+                discountPercent: subInfo.discountPercent || 0,
+                discountAmount: subInfo.discountAmount || 0
+            },
 
             wardName: calculation.verifiedWard?.wardName || ward?.wardName || "",
             bedNumber: calculation.verifiedWard?.bedNumber || ward?.bedNumber || "",
@@ -398,12 +482,12 @@ const bookClinicOrder = async (req, res) => {
             couponDetails: calculation.pricingBreakdown.couponId ? {
                 couponId: calculation.pricingBreakdown.couponId,
                 couponCode: couponCode,
-                discountValue: calculation.pricingBreakdown.discountAmount
+                discountValue: calculation.pricingBreakdown.couponDiscount
             } : undefined,
 
             status: paymentMethod === 'COD' || totalPayable === 0 ? 'Confirmed' : 'Pending',
-            paymentMethod,
-            paymentStatus: 'Pending',
+            paymentMethod: totalPayable === 0 && subInfo.freeClinicOpdQuotaApplied ? 'COD' : paymentMethod,
+            paymentStatus: totalPayable === 0 ? 'Paid' : 'Pending',
             paymentDetails: {
                 razorpayOrderId: rzpOrder ? rzpOrder.id : ""
             }
@@ -424,6 +508,11 @@ const bookClinicOrder = async (req, res) => {
                 status: 'Reserved',
                 currentAppointmentId: newAppointment._id
             });
+        }
+
+        // ✅ ADDED: Deduct freeClinicOOPDVisitCount for COD / Free OPD bookings
+        if ((paymentMethod === 'COD' || totalPayable === 0) && subInfo.freeClinicOpdQuotaApplied) {
+            await deductBenefitCount(userId, 'freeClinicOOPDVisitCount');
         }
 
         // Generate OPD Token immediately for Confirmed (COD / Free) bookings when doctor is selected
@@ -473,12 +562,12 @@ const bookClinicOrder = async (req, res) => {
 const verifyClinicPayment = async (req, res) => {
     try {
         const userId = req.user.id;
-        const { 
-            appointmentId, 
-            bookingId, 
-            razorpayOrderId, 
-            razorpayPaymentId, 
-            razorpaySignature 
+        const {
+            appointmentId,
+            bookingId,
+            razorpayOrderId,
+            razorpayPaymentId,
+            razorpaySignature
         } = req.body;
 
         const targetId = appointmentId || bookingId;
@@ -516,6 +605,8 @@ const verifyClinicPayment = async (req, res) => {
             return res.status(404).json({ success: false, message: "Clinic booking record not found." });
         }
 
+        const wasAlreadyPaid = booking.paymentStatus === 'Paid';
+
         booking.paymentStatus = 'Paid';
         booking.paymentMethod = 'Online';
         booking.status = 'Confirmed'; // Remains Confirmed until Doctor explicitly starts treatment
@@ -528,6 +619,11 @@ const verifyClinicPayment = async (req, res) => {
         };
 
         await booking.save();
+
+        // ✅ ADDED: Deduct freeClinicOOPDVisitCount if quota was used (safe against duplicate verification)
+        if (!wasAlreadyPaid && booking.subscriptionDetails?.freeClinicOpdQuotaUsed) {
+            await deductBenefitCount(userId, 'freeClinicOOPDVisitCount');
+        }
 
         // Remove hold & allot Bed as Occupied (and sync Ward availableBeds)
         if (booking.bedId) {
@@ -652,7 +748,7 @@ const getMyClinicBookings = async (req, res) => {
 };
 
 // ==========================================
-// 🔍 5. GET SINGLE CLINIC BOOKING FULL DETAILS (With Live Token Queue Status)
+// 🔍 5. GET SINGLE CLINIC BOOKING FULL DETAILS (With Live Token & Subscription Details)
 // ==========================================
 const getSingleClinicBooking = async (req, res) => {
     try {
@@ -670,6 +766,14 @@ const getSingleClinicBooking = async (req, res) => {
         .populate('clinicId', 'name clinicName city state address phoneNumber image posterimage')
         .populate('doctorId', 'name speciality qualification experienceYears languages fees profileImage cabinNumber')
         .populate('ambulanceId', 'name vehicleNumber vehicleType phone driverName pricing')
+        .populate({
+            path: 'subscriptionDetails.userSubscriptionId',
+            select: 'planId startDate endDate status remainingBenefits discountPercentages',
+            populate: {
+                path: 'planId',
+                select: 'name planImage validityInDays price'
+            }
+        })
         .lean();
 
         if (!booking) {
@@ -685,10 +789,36 @@ const getSingleClinicBooking = async (req, res) => {
             });
         }
 
+        const subDetails = booking.subscriptionDetails || {
+            isSubscriptionApplied: false,
+            userSubscriptionId: null,
+            planName: "",
+            freeClinicOpdQuotaUsed: false,
+            discountPercent: 0,
+            discountAmount: 0
+        };
+
+        const pricingSummary = {
+            originalDoctorFee: booking.pricingBreakdown?.originalBaseFee || booking.pricingBreakdown?.baseFee || 0,
+            doctorFeeAfterSubscription: booking.pricingBreakdown?.baseFee || 0,
+            bedFee: booking.pricingBreakdown?.visitCharges || 0,
+            ambulanceFee: booking.pricingBreakdown?.extraCharges || 0,
+            subtotal: booking.pricingBreakdown?.subtotal || booking.totalAmount || 0,
+            subscriptionDiscount: subDetails.discountAmount || 0,
+            subscriptionDiscountPercent: subDetails.discountPercent || 0,
+            freeClinicOpdQuotaUsed: Boolean(subDetails.freeClinicOpdQuotaUsed),
+            couponCode: booking.couponDetails?.couponCode || null,
+            couponDiscount: booking.couponDetails?.discountValue || 0,
+            totalDiscount: booking.pricingBreakdown?.discountAmount || 0,
+            totalAmount: booking.totalAmount || 0
+        };
+
         res.json({
             success: true,
             data: {
                 ...booking,
+                subscriptionDetails: subDetails,
+                pricingSummary,
                 tokenQueueStatus
             }
         });

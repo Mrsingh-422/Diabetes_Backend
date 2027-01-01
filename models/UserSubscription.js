@@ -21,7 +21,17 @@ const userSubscriptionSchema = new mongoose.Schema({
         freeAmbulanceTripsCount: { type: Number, default: 0 },
         freeDiabetecCoachCount: { type: Number, default: 0 }
     },
-
+    //  ADDED: Snapshot of Percentage Discounts at the time of Purchase
+    discountPercentages: {
+        doctorAppointment: { type: Number, default: 0, min: 0, max: 100 },
+        clinicOpd: { type: Number, default: 0, min: 0, max: 100 },
+        labTest: { type: Number, default: 0, min: 0, max: 100 },
+        labDelivery: { type: Number, default: 0, min: 0, max: 100 },
+        pharmacy: { type: Number, default: 0, min: 0, max: 100 },
+        food: { type: Number, default: 0, min: 0, max: 100 },
+        ambulance: { type: Number, default: 0, min: 0, max: 100 },
+        diabeticCoach: { type: Number, default: 0, min: 0, max: 100 }
+    },
     paymentStatus: {
         type: String,
         enum: ['Pending', 'Paid', 'Failed'],

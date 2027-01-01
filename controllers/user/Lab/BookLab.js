@@ -44,7 +44,7 @@ const Driver = require('../../../models/Driver');
 const { sendPushNotification,notifyAdminsAndVendor } = require('../../../utils/notification'); // For Notifications
 
 const { createRazorpayOrder, verifyRazorpaySignature, fetchAndMapRazorpayPayment } = require('../../../utils/razorpay'); // 👈 Razorpay Helpers Imported
-const { checkAndApplyBenefit, deductBenefitCount, refundBenefitCount } = require('../../../utils/subscriptionBenefitHelper');
+const { checkAndApplyBenefit, deductBenefitCount,checkAndApplyServiceDiscount, refundBenefitCount } = require('../../../utils/subscriptionBenefitHelper');
 const { isCodEnabled } = require('../../../utils/policyHelper');
 
 
@@ -1319,10 +1319,10 @@ const checkoutLabBooking = async (req, res) => {
             return res.status(401).json({ success: false, message: "User not authenticated." });
         }
 
-        const { 
-            labId, 
-            collectionType = 'Home Collection', 
-            isRapid = false, 
+        const {
+            labId,
+            collectionType = 'Home Collection',
+            isRapid = false,
             couponCode,
             userLat,
             userLng
@@ -1332,17 +1332,15 @@ const checkoutLabBooking = async (req, res) => {
             return res.status(400).json({ success: false, message: "labId is required." });
         }
 
-        // 1. Fetch Lab Cart
         const cart = await Cart.findOne({ userId });
         if (!cart || !cart.labCart || !cart.labCart.items || cart.labCart.items.length === 0) {
-            return res.status(400).json({ 
-                success: false, 
+            return res.status(400).json({
+                success: false,
                 errorStep: "CART_EMPTY",
-                message: "Your lab cart is empty. Please add tests or packages before checkout." 
+                message: "Your lab cart is empty. Please add tests or packages before checkout."
             });
         }
 
-        // 2. Resolve Patients Multiplier
         let rawPatients = req.body.selectedPatients || req.body.patients || req.body.selectedPatientIds || cart.labCart.selectedPatients || [];
         if (typeof rawPatients === 'string') {
             try { rawPatients = JSON.parse(rawPatients); } catch (e) { rawPatients = []; }
@@ -1350,7 +1348,6 @@ const checkoutLabBooking = async (req, res) => {
 
         const patientMultiplier = Array.isArray(rawPatients) && rawPatients.length > 0 ? rawPatients.length : 1;
 
-        // 3. Resolve Address
         let parsedAddress = null;
         if (req.body.address) {
             try {
@@ -1360,7 +1357,6 @@ const checkoutLabBooking = async (req, res) => {
             }
         }
 
-        // 4. Calculate Base Tests Total & Multiplied Total
         let baseTestsTotal = 0;
         const processedItems = [];
 
@@ -1380,7 +1376,12 @@ const checkoutLabBooking = async (req, res) => {
 
         const multipliedTotal = baseTestsTotal * patientMultiplier;
 
-        // 5. Dynamic Logistics Calculation (Home Collection vs Visit Lab + Distance)
+        // ✅ 1. SUBSCRIPTION PERCENTAGE DISCOUNT ON LAB TESTS (labTest %)
+        const testDiscountInfo = await checkAndApplyServiceDiscount(userId, 'labTest', multipliedTotal);
+        const subscriptionTestDiscount = testDiscountInfo.discountAmount;
+        const amountAfterTestSubDiscount = Math.max(0, multipliedTotal - subscriptionTestDiscount);
+
+        // 2. Dynamic Home Collection & Fast Report Charges
         let standardHomeCollectionCharge = 0;
         let fastReportCharge = 0;
         const isFastReporting = String(isRapid) === 'true';
@@ -1401,59 +1402,67 @@ const checkoutLabBooking = async (req, res) => {
                 }
             }
 
-            // Base distance vs additional km calculation
             let calculatedFee = baseHomeFee;
             if (distance > baseDistance) {
                 calculatedFee += Math.round((distance - baseDistance) * pricePerKm);
             }
 
-            // Free delivery threshold check
             if (freeThreshold > 0 && multipliedTotal >= freeThreshold) {
                 standardHomeCollectionCharge = 0;
             } else {
                 standardHomeCollectionCharge = calculatedFee;
             }
-        } else {
-            // Visit Lab / Walk-in at diagnostic center
-            standardHomeCollectionCharge = 0;
         }
 
-        // Fast Express Reporting applies in BOTH Home Collection & Visit Lab if enabled!
         if (isFastReporting) {
             fastReportCharge = fastReportExtraFee;
         }
 
-        // 6. Evaluate Subscription Benefit (Free Home Collection Quota Check)
-        let deliveryBenefit = { isApplied: false, hasActiveSubscription: false, isBenefitExhausted: false, remainingCount: 0 };
+        // ✅ 3. HOME COLLECTION: Priority 1 -> Free Count | Priority 2 -> labDelivery % Off
+        let deliveryBenefit = { isApplied: false, hasActiveSubscription: false, isBenefitExhausted: false, remainingCount: 0, planName: "" };
+        let deliveryDiscountInfo = { isDiscountApplied: false, discountPercent: 0, discountAmount: 0 };
         let finalHomeCollectionCharge = 0;
 
         if (collectionType === 'Home Collection' && standardHomeCollectionCharge > 0) {
             deliveryBenefit = await checkAndApplyBenefit(userId, 'freeLabDeliveriesCount', standardHomeCollectionCharge);
-            finalHomeCollectionCharge = deliveryBenefit.amount;
+            if (deliveryBenefit.isApplied) {
+                finalHomeCollectionCharge = 0; // Free quota applied
+            } else {
+                deliveryDiscountInfo = await checkAndApplyServiceDiscount(userId, 'labDelivery', standardHomeCollectionCharge);
+                finalHomeCollectionCharge = deliveryDiscountInfo.finalAmount;
+            }
         }
 
-        // 7. Evaluate Coupon Discount on Multiplied Total
+        // 4. Coupon Discount
         let couponDiscount = 0;
         let validCouponId = null;
 
         if (couponCode && typeof couponCode === 'string' && couponCode.trim() !== '' && couponCode !== 'undefined') {
             const cleanCode = couponCode.trim().toUpperCase();
-            const coupon = await Coupon.findOne({ 
-                couponName: cleanCode, 
+            const coupon = await Coupon.findOne({
+                couponName: cleanCode,
                 isActive: true,
                 expiryDate: { $gte: new Date() }
             });
 
             if (coupon && multipliedTotal >= coupon.minOrderAmount) {
                 if (!coupon.vendorId || String(coupon.vendorId) === String(labId) || coupon.vendorType === 'All' || coupon.vendorType === 'Lab') {
-                    couponDiscount = Math.min((multipliedTotal * coupon.discountPercentage) / 100, coupon.maxDiscount);
+                    couponDiscount = Math.min(
+                        Math.round((amountAfterTestSubDiscount * coupon.discountPercentage) / 100),
+                        coupon.maxDiscount,
+                        amountAfterTestSubDiscount
+                    );
                     validCouponId = coupon._id;
                 }
             }
         }
 
+        const totalSubscriptionDiscount = subscriptionTestDiscount + deliveryDiscountInfo.discountAmount;
         const isCodAvailable = await isCodEnabled('Lab', userId);
-        const totalPayable = Math.max(0, Math.round((multipliedTotal - couponDiscount) + finalHomeCollectionCharge + fastReportCharge));
+        const totalPayable = Math.max(
+            0,
+            Math.round((amountAfterTestSubDiscount - couponDiscount) + finalHomeCollectionCharge + fastReportCharge)
+        );
 
         res.status(200).json({
             success: true,
@@ -1467,6 +1476,11 @@ const checkoutLabBooking = async (req, res) => {
                     baseTestsTotal: Math.round(baseTestsTotal),
                     patientMultiplier,
                     multipliedTotal: Math.round(multipliedTotal),
+                    subscriptionTestDiscount: Math.round(subscriptionTestDiscount),
+                    subscriptionTestDiscountPercent: testDiscountInfo.discountPercent,
+                    subscriptionDeliveryDiscount: Math.round(deliveryDiscountInfo.discountAmount),
+                    subscriptionDeliveryDiscountPercent: deliveryDiscountInfo.discountPercent,
+                    totalSubscriptionDiscount: Math.round(totalSubscriptionDiscount),
                     couponDiscount: Math.round(couponDiscount),
                     couponId: validCouponId,
                     homeSampleCollectionCharge: finalHomeCollectionCharge,
@@ -1475,13 +1489,19 @@ const checkoutLabBooking = async (req, res) => {
                     totalAmount: Math.round(totalPayable)
                 },
                 subscriptionBenefit: {
-                    isApplied: deliveryBenefit.isApplied,
-                    hasActiveSubscription: deliveryBenefit.hasActiveSubscription,
+                    isApplied: deliveryBenefit.isApplied || testDiscountInfo.isDiscountApplied || deliveryDiscountInfo.isDiscountApplied,
+                    hasActiveSubscription: deliveryBenefit.hasActiveSubscription || testDiscountInfo.hasActiveSubscription,
                     isBenefitExhausted: deliveryBenefit.isBenefitExhausted,
                     remainingCount: deliveryBenefit.remainingCount,
-                    planName: deliveryBenefit.planName || "",
+                    planName: testDiscountInfo.planName || deliveryBenefit.planName || "",
                     benefitField: "freeLabDeliveriesCount",
-                    exhaustedMessage: deliveryBenefit.exhaustedMessage || (deliveryBenefit.isBenefitExhausted ? "Your subscription free delivery/service quota has been exhausted. Standard charges have been applied." : "")
+                    exhaustedMessage: deliveryBenefit.exhaustedMessage || "",
+                    percentageApplied: {
+                        labTestPercent: testDiscountInfo.discountPercent,
+                        labTestDiscountAmount: testDiscountInfo.discountAmount,
+                        labDeliveryPercent: deliveryDiscountInfo.discountPercent,
+                        labDeliveryDiscountAmount: deliveryDiscountInfo.discountAmount
+                    }
                 },
                 selectedPatients: rawPatients,
                 address: parsedAddress,
@@ -1527,20 +1547,18 @@ const bookLabTest = async (req, res) => {
             return res.status(401).json({ success: false, message: "User not authenticated." });
         }
 
-        // 1. Fetch Cart
         const cart = await Cart.findOne({ userId });
         if (!cart || !cart.labCart || !cart.labCart.items || cart.labCart.items.length === 0) {
-            return res.status(400).json({ 
-                success: false, 
+            return res.status(400).json({
+                success: false,
                 errorStep: "CART_EMPTY",
-                message: "Your lab cart is empty. Please add tests or packages before booking." 
+                message: "Your lab cart is empty. Please add tests or packages before booking."
             });
         }
 
         const labId = cart.labCart.labId;
         const collectionType = req.body.collectionType || 'Home Collection';
 
-        // 2. Parse Address
         let parsedAddress = null;
         try {
             if (typeof req.body.address === 'string') {
@@ -1562,7 +1580,6 @@ const bookLabTest = async (req, res) => {
             }
         }
 
-        // 3. Resolve Patients List & Multiplier
         let rawPatients = req.body.selectedPatients || req.body.patients || cart.labCart.selectedPatients || [];
         if (typeof rawPatients === 'string') {
             try { rawPatients = JSON.parse(rawPatients); } catch (e) { rawPatients = []; }
@@ -1570,7 +1587,6 @@ const bookLabTest = async (req, res) => {
 
         const patientMultiplier = Array.isArray(rawPatients) && rawPatients.length > 0 ? rawPatients.length : 1;
 
-        // 4. Calculate Tests Total
         let baseTestsTotal = 0;
         const testItems = [];
         const packageItems = [];
@@ -1598,7 +1614,12 @@ const bookLabTest = async (req, res) => {
 
         const multipliedTotal = baseTestsTotal * patientMultiplier;
 
-        // 5. Calculate Logistics Charges from DeliveryCharge Model
+        // ✅ 1. Subscription % Discount on Tests
+        const testDiscountInfo = await checkAndApplyServiceDiscount(userId, 'labTest', multipliedTotal);
+        const subscriptionTestDiscount = testDiscountInfo.discountAmount;
+        const amountAfterTestSubDiscount = Math.max(0, multipliedTotal - subscriptionTestDiscount);
+
+        // 2. Logistics Charges
         let standardHomeCollectionCharge = 0;
         let fastReportCharge = 0;
         const isFastReporting = String(req.body.isRapid) === 'true';
@@ -1620,16 +1641,22 @@ const bookLabTest = async (req, res) => {
             fastReportCharge = fastReportExtraFee;
         }
 
-        // Apply Subscription Benefit on Home Collection Fee
+        // ✅ 3. Home Collection: Free Quota OR labDelivery % Off
         let deliveryBenefit = { isApplied: false };
+        let deliveryDiscountInfo = { discountPercent: 0, discountAmount: 0 };
         let finalHomeCollectionCharge = 0;
 
         if (collectionType === 'Home Collection' && standardHomeCollectionCharge > 0) {
             deliveryBenefit = await checkAndApplyBenefit(userId, 'freeLabDeliveriesCount', standardHomeCollectionCharge);
-            finalHomeCollectionCharge = deliveryBenefit.amount;
+            if (deliveryBenefit.isApplied) {
+                finalHomeCollectionCharge = 0;
+            } else {
+                deliveryDiscountInfo = await checkAndApplyServiceDiscount(userId, 'labDelivery', standardHomeCollectionCharge);
+                finalHomeCollectionCharge = deliveryDiscountInfo.finalAmount;
+            }
         }
 
-        // 6. Coupon Discount Calculation
+        // 4. Coupon Discount
         let couponDiscount = 0;
         let appliedCouponObj = null;
         const couponCode = req.body.couponCode;
@@ -1644,7 +1671,11 @@ const bookLabTest = async (req, res) => {
 
             if (coupon && multipliedTotal >= coupon.minOrderAmount) {
                 if (!coupon.vendorId || String(coupon.vendorId) === String(labId) || coupon.vendorType === 'All' || coupon.vendorType === 'Lab') {
-                    couponDiscount = Math.min((multipliedTotal * coupon.discountPercentage) / 100, coupon.maxDiscount);
+                    couponDiscount = Math.min(
+                        Math.round((amountAfterTestSubDiscount * coupon.discountPercentage) / 100),
+                        coupon.maxDiscount,
+                        amountAfterTestSubDiscount
+                    );
                     appliedCouponObj = {
                         couponId: coupon._id,
                         couponName: coupon.couponName,
@@ -1655,9 +1686,12 @@ const bookLabTest = async (req, res) => {
             }
         }
 
-        const totalAmount = Math.max(0, Math.round((multipliedTotal - couponDiscount) + finalHomeCollectionCharge + fastReportCharge));
+        const totalSubscriptionDiscount = subscriptionTestDiscount + deliveryDiscountInfo.discountAmount;
+        const totalAmount = Math.max(
+            0,
+            Math.round((amountAfterTestSubDiscount - couponDiscount) + finalHomeCollectionCharge + fastReportCharge)
+        );
 
-        // 7. Payment Mode Check
         const paymentMethod = req.body.paymentMethod || 'COD';
         const isCod = (paymentMethod === 'COD');
 
@@ -1684,7 +1718,6 @@ const bookLabTest = async (req, res) => {
             ? req.body.appointmentTime.trim()
             : "09:00 AM - 11:00 AM";
 
-        // 8. Razorpay Order Creation (Online Only)
         let rzpOrder = null;
         if (!isCod && totalAmount > 0) {
             rzpOrder = await createRazorpayOrder(totalAmount, `rcpt_${bookingId}`);
@@ -1692,7 +1725,6 @@ const bookLabTest = async (req, res) => {
 
         const initialStatus = isCod ? 'Confirmed' : 'Pending';
 
-        // 9. Save Lab Booking Document
         const newBooking = await LabBooking.create({
             bookingId,
             userId,
@@ -1712,6 +1744,16 @@ const bookLabTest = async (req, res) => {
                 itemDiscount: 0,
                 appliedCoupon: appliedCouponObj,
                 couponDiscount: Math.round(couponDiscount),
+                subscriptionDiscount: Math.round(totalSubscriptionDiscount),
+                subscriptionDiscountDetails: {
+                    subscriptionId: testDiscountInfo.subscriptionId || deliveryBenefit.subId || deliveryDiscountInfo.subscriptionId || null,
+                    planName: testDiscountInfo.planName || deliveryBenefit.planName || deliveryDiscountInfo.planName || "",
+                    freeDeliveryQuotaUsed: Boolean(deliveryBenefit.isApplied),
+                    testsDiscountPercent: testDiscountInfo.discountPercent || 0,
+                    testsDiscountAmount: subscriptionTestDiscount || 0,
+                    deliveryDiscountPercent: deliveryDiscountInfo.discountPercent || 0,
+                    deliveryDiscountAmount: deliveryDiscountInfo.discountAmount || 0
+                },
                 homeVisitCharge: finalHomeCollectionCharge,
                 distanceCharge: 0,
                 rapidDeliveryCharge: Math.round(fastReportCharge),
@@ -1725,7 +1767,6 @@ const bookLabTest = async (req, res) => {
             }
         });
 
-        // 10. For COD / Zero-Amount Orders: Deduct Quota, Clear Cart & Alert Vendor
         if (isCod || totalAmount === 0) {
             if (deliveryBenefit.isApplied) {
                 await deductBenefitCount(userId, 'freeLabDeliveriesCount');
@@ -1761,7 +1802,6 @@ const bookLabTest = async (req, res) => {
             });
         }
 
-        // 11. Online Payment Response
         return res.status(201).json({
             success: true,
             message: "Razorpay order initialized. Complete payment to confirm booking.",
@@ -2380,32 +2420,32 @@ const verifyLabPayment = async (req, res) => {
             body = { ...body, ...body.paymentDetails };
         }
 
-        const rzpPaymentId = body.razorpay_payment_id || 
-                             body.razorpayPaymentId || 
-                             body.paymentId || 
+        const rzpPaymentId = body.razorpay_payment_id ||
+                             body.razorpayPaymentId ||
+                             body.paymentId ||
                              body.payment_id;
 
-        const rzpOrderId = body.razorpay_order_id || 
-                           body.razorpayOrderId || 
-                           body.orderId || 
+        const rzpOrderId = body.razorpay_order_id ||
+                           body.razorpayOrderId ||
+                           body.orderId ||
                            body.order_id;
 
-        const rzpSignature = body.razorpay_signature || 
-                             body.razorpaySignature || 
+        const rzpSignature = body.razorpay_signature ||
+                             body.razorpaySignature ||
                              body.signature;
 
-        const targetBookingId = body.bookingId || 
-                                body.bookingMongoId || 
-                                body.appointmentId || 
-                                body.id || 
+        const targetBookingId = body.bookingId ||
+                                body.bookingMongoId ||
+                                body.appointmentId ||
+                                body.id ||
                                 body._id;
 
         if (!rzpPaymentId) {
             console.error("❌ [DEBUG: verifyLabPayment] Failed: Missing razorpayPaymentId / razorpay_payment_id");
-            return res.status(400).json({ 
-                success: false, 
+            return res.status(400).json({
+                success: false,
                 errorStep: "MISSING_PAYMENT_ID",
-                message: "Missing payment transaction ID (razorpayPaymentId / razorpay_payment_id)." 
+                message: "Missing payment transaction ID (razorpayPaymentId / razorpay_payment_id)."
             });
         }
 
@@ -2442,14 +2482,16 @@ const verifyLabPayment = async (req, res) => {
 
         if (!booking) {
             console.error("❌ [DEBUG: verifyLabPayment] Failed: No booking found for verification.");
-            return res.status(404).json({ 
-                success: false, 
+            return res.status(404).json({
+                success: false,
                 errorStep: "BOOKING_NOT_FOUND",
-                message: "Lab booking record not found for verification." 
+                message: "Lab booking record not found for verification."
             });
         }
 
         console.log(`✅ [DEBUG: verifyLabPayment] Step 1: Found Booking #${booking.bookingId} (ID: ${booking._id})`);
+
+        const wasAlreadyPaid = booking.paymentStatus === 'Paid';
 
         // Cryptographic Signature Verification
         let isVerified = false;
@@ -2465,10 +2507,10 @@ const verifyLabPayment = async (req, res) => {
 
         if (!isVerified && process.env.NODE_ENV === 'production') {
             console.error("❌ [DEBUG: verifyLabPayment] Failed: Signature Mismatch in Production.");
-            return res.status(400).json({ 
-                success: false, 
+            return res.status(400).json({
+                success: false,
                 errorStep: "SIGNATURE_MISMATCH",
-                message: "Payment signature verification failed. Invalid transaction signature." 
+                message: "Payment signature verification failed. Invalid transaction signature."
             });
         }
 
@@ -2501,20 +2543,20 @@ const verifyLabPayment = async (req, res) => {
         booking.paymentMethod = paymentRecord.method || 'Online';
         booking.paymentDetails = paymentRecord;
         booking.tracking = {
-            otp: Math.floor(100000 + Math.random() * 900000).toString()
+            otp: booking.tracking?.otp || Math.floor(100000 + Math.random() * 900000).toString()
         };
         await booking.save();
 
         console.log(`✅ [DEBUG: verifyLabPayment] Step 2: Booking #${booking.bookingId} successfully confirmed & saved.`);
 
-        // Deduct Subscription Quota if Free Delivery was applied
-        if (booking.billSummary?.deliveryCharge === 0 && booking.collectionType === 'Home Collection') {
+        // ✅ ADDED: Deduct Subscription Free Delivery Quota only if freeDeliveryQuotaUsed is true (and prevent double deduction)
+        if (!wasAlreadyPaid && booking.billSummary?.subscriptionDiscountDetails?.freeDeliveryQuotaUsed) {
             await deductBenefitCount(userId, 'freeLabDeliveriesCount');
             console.log(`✨ [DEBUG: verifyLabPayment] Deducted 1 free lab delivery count.`);
         }
 
         // Update Coupon Usage
-        if (booking.billSummary?.appliedCoupon?.couponId) {
+        if (!wasAlreadyPaid && booking.billSummary?.appliedCoupon?.couponId) {
             await Coupon.findByIdAndUpdate(booking.billSummary.appliedCoupon.couponId, {
                 $push: { usedBy: { userId, usageCount: 1 } }
             });
@@ -2523,27 +2565,29 @@ const verifyLabPayment = async (req, res) => {
         // Auto-Clear Lab Cart
         await Cart.findOneAndUpdate(
             { userId },
-            { 
-                $set: { 
-                    "labCart.items": [], 
-                    "labCart.labId": null, 
+            {
+                $set: {
+                    "labCart.items": [],
+                    "labCart.labId": null,
                     "labCart.categoryType": null,
                     "labCart.selectedPatients": []
-                } 
+                }
             }
         );
         console.log(`🧹 [DEBUG: verifyLabPayment] Lab cart cleared.`);
 
         // Real-Time Notification to Lab
-        try {
-            await notifyAdminsAndVendor(
-                booking.labId,
-                'lab',
-                "🧪 New Lab Booking Paid & Confirmed!",
-                `Booking #${booking.bookingId} for ₹${booking.billSummary.totalAmount} has been confirmed.`,
-                { bookingId: booking._id.toString(), orderId: booking.bookingId, type: 'new_lab_booking' }
-            );
-        } catch (notifErr) {}
+        if (!wasAlreadyPaid) {
+            try {
+                await notifyAdminsAndVendor(
+                    booking.labId,
+                    'lab',
+                    "🧪 New Lab Booking Paid & Confirmed!",
+                    `Booking #${booking.bookingId} for ₹${booking.billSummary.totalAmount} has been confirmed.`,
+                    { bookingId: booking._id.toString(), orderId: booking.bookingId, type: 'new_lab_booking' }
+                );
+            } catch (notifErr) {}
+        }
 
         return res.status(200).json({
             success: true,
@@ -2555,13 +2599,12 @@ const verifyLabPayment = async (req, res) => {
 
     } catch (error) {
         console.error("🚨 [DEBUG: verifyLabPayment EXCEPTION]:", error);
-        return res.status(500).json({ 
-            success: false, 
-            message: error.message || "Internal Server Error during payment verification." 
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Internal Server Error during payment verification."
         });
     }
 };
-
 
 // 10. ADD RATING & REVIEW
 const rateLabOrder = async (req, res) => {

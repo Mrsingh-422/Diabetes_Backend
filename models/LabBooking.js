@@ -104,7 +104,16 @@ const labBookingSchema = new mongoose.Schema({
             minOrderAmount: Number
         },
         couponDiscount: { type: Number, default: 0 },  // Calculated from Coupon Model
-
+         subscriptionDiscount: { type: Number, default: 0 },
+        subscriptionDiscountDetails: {
+            subscriptionId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserSubscription', default: null },
+            planName: { type: String, default: "" },
+            freeDeliveryQuotaUsed: { type: Boolean, default: false },
+            testsDiscountPercent: { type: Number, default: 0 },
+            testsDiscountAmount: { type: Number, default: 0 },
+            deliveryDiscountPercent: { type: Number, default: 0 },
+            deliveryDiscountAmount: { type: Number, default: 0 }
+        },
         // Charges logic:
         // 1. Home Visit: If collectionType === 'Home Collection', use DeliveryCharge.fixedPrice
         // 2. Distance: (User Dist - fixedDistance) * pricePerKM

@@ -474,6 +474,7 @@ const deleteSubscriptionDiseaseByAdmin = async (req, res) => {
 // 3. SUBSCRIPTION PLAN CRUD (With planImage + freeDiabetecCoachCount)
 // ==========================================
 
+const clampPercent = (val) => Math.min(100, Math.max(0, Number(val) || 0));
 const createSubscriptionPlanByAdmin = async (req, res) => {
     try {
         const {
@@ -486,6 +487,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
             description,
             features,
             benefits,
+            discountPercentages,
             termsAndConditions,
             isActive
         } = req.body;
@@ -530,6 +532,7 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
         }
 
         const parsedBenefits = safeParseJson(benefits, {});
+        const parsedDiscounts = safeParseJson(discountPercentages, {});
 
         const resolvedPlanImage = req.file
             ? `/uploads/subscriptions/${req.file.filename}`
@@ -556,6 +559,17 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
                 freeAmbulanceTripsCount: Number(parsedBenefits.freeAmbulanceTripsCount || 0),
                 freeDiabetecCoachCount: Number(parsedBenefits.freeDiabetecCoachCount || 0)
             },
+            // ✅ ADDED: Service-Wise Percentage Discounts
+            discountPercentages: {
+                doctorAppointment: clampPercent(parsedDiscounts.doctorAppointment),
+                clinicOpd: clampPercent(parsedDiscounts.clinicOpd),
+                labTest: clampPercent(parsedDiscounts.labTest),
+                labDelivery: clampPercent(parsedDiscounts.labDelivery),
+                pharmacy: clampPercent(parsedDiscounts.pharmacy),
+                food: clampPercent(parsedDiscounts.food),
+                ambulance: clampPercent(parsedDiscounts.ambulance),
+                diabeticCoach: clampPercent(parsedDiscounts.diabeticCoach)
+            },
             isActive: isActive !== undefined ? Boolean(isActive === true || isActive === 'true') : true
         });
 
@@ -570,25 +584,6 @@ const createSubscriptionPlanByAdmin = async (req, res) => {
         });
     } catch (error) {
         if (req.file) deleteFile(req.file.path);
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-const getAllSubscriptionPlansByAdmin = async (req, res) => {
-    try {
-        const { categoryId, isActive } = req.query;
-        const filter = {};
-        if (categoryId && mongoose.Types.ObjectId.isValid(categoryId)) filter.categoryId = categoryId;
-        if (isActive !== undefined) filter.isActive = isActive === 'true';
-
-        const plans = await SubscriptionPlan.find(filter)
-            .populate('categoryId', 'name description')
-            .populate('diseaseIds', 'name slug')
-            .sort({ createdAt: -1 })
-            .lean();
-
-        res.status(200).json({ success: true, count: plans.length, data: plans });
-    } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -617,6 +612,7 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
             description,
             features,
             benefits,
+            discountPercentages,
             isActive,
             termsAndConditions
         } = req.body;
@@ -689,6 +685,41 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
             };
         }
 
+        // ✅ ADDED: Partial update for discountPercentages
+        if (discountPercentages !== undefined) {
+            const parsedDiscounts = safeParseJson(discountPercentages, {});
+            const currentDiscounts = existingPlan.discountPercentages?.toObject
+                ? existingPlan.discountPercentages.toObject()
+                : (existingPlan.discountPercentages || {});
+
+            updateData.discountPercentages = {
+                doctorAppointment: parsedDiscounts.doctorAppointment !== undefined
+                    ? clampPercent(parsedDiscounts.doctorAppointment)
+                    : (currentDiscounts.doctorAppointment || 0),
+                clinicOpd: parsedDiscounts.clinicOpd !== undefined
+                    ? clampPercent(parsedDiscounts.clinicOpd)
+                    : (currentDiscounts.clinicOpd || 0),
+                labTest: parsedDiscounts.labTest !== undefined
+                    ? clampPercent(parsedDiscounts.labTest)
+                    : (currentDiscounts.labTest || 0),
+                labDelivery: parsedDiscounts.labDelivery !== undefined
+                    ? clampPercent(parsedDiscounts.labDelivery)
+                    : (currentDiscounts.labDelivery || 0),
+                pharmacy: parsedDiscounts.pharmacy !== undefined
+                    ? clampPercent(parsedDiscounts.pharmacy)
+                    : (currentDiscounts.pharmacy || 0),
+                food: parsedDiscounts.food !== undefined
+                    ? clampPercent(parsedDiscounts.food)
+                    : (currentDiscounts.food || 0),
+                ambulance: parsedDiscounts.ambulance !== undefined
+                    ? clampPercent(parsedDiscounts.ambulance)
+                    : (currentDiscounts.ambulance || 0),
+                diabeticCoach: parsedDiscounts.diabeticCoach !== undefined
+                    ? clampPercent(parsedDiscounts.diabeticCoach)
+                    : (currentDiscounts.diabeticCoach || 0)
+            };
+        }
+
         const updatedPlan = await SubscriptionPlan.findByIdAndUpdate(
             id,
             { $set: updateData },
@@ -703,6 +734,52 @@ const updateSubscriptionPlanByAdmin = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+const getAllSubscriptionPlansByAdmin = async (req, res) => {
+    try {
+        const { categoryId, isActive } = req.query;
+        const filter = {};
+        if (categoryId && mongoose.Types.ObjectId.isValid(categoryId)) filter.categoryId = categoryId;
+        if (isActive !== undefined) filter.isActive = isActive === 'true';
+
+        const plans = await SubscriptionPlan.find(filter)
+            .populate('categoryId', 'name description')
+            .populate('diseaseIds', 'name slug')
+            .sort({ createdAt: -1 })
+            .lean();
+
+        // Ensure all benefit & percentage keys are always present (even for older DB records)
+        const formattedPlans = plans.map((plan) => ({
+            ...plan,
+            planImage: plan.planImage || null,
+            benefits: {
+                unlimitedCodAccess: plan.benefits?.unlimitedCodAccess ?? true,
+                freeDoctorAppointmentsCount: plan.benefits?.freeDoctorAppointmentsCount ?? 0,
+                freeClinicOOPDVisitCount: plan.benefits?.freeClinicOOPDVisitCount ?? 0,
+                freeLabDeliveriesCount: plan.benefits?.freeLabDeliveriesCount ?? 0,
+                freePharmacyDeliveriesCount: plan.benefits?.freePharmacyDeliveriesCount ?? 0,
+                freeAmbulanceTripsCount: plan.benefits?.freeAmbulanceTripsCount ?? 0,
+                freeDiabetecCoachCount: plan.benefits?.freeDiabetecCoachCount ?? 0
+            },
+            discountPercentages: {
+                doctorAppointment: plan.discountPercentages?.doctorAppointment ?? 0,
+                clinicOpd: plan.discountPercentages?.clinicOpd ?? 0,
+                labTest: plan.discountPercentages?.labTest ?? 0,
+                labDelivery: plan.discountPercentages?.labDelivery ?? 0,
+                pharmacy: plan.discountPercentages?.pharmacy ?? 0,
+                food: plan.discountPercentages?.food ?? 0,
+                ambulance: plan.discountPercentages?.ambulance ?? 0,
+                diabeticCoach: plan.discountPercentages?.diabeticCoach ?? 0
+            }
+        }));
+
+        res.status(200).json({ success: true, count: formattedPlans.length, data: formattedPlans });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+
 
 const toggleSubscriptionPlanStatusByAdmin = async (req, res) => {
     try {
